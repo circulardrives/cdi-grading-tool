@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+- **`cdi-health selftest` starts tests on drives that already have self-test history.** Before, any drive with any old log entry stopped new tests on every drive. Only a test that is still running is left alone now. To look at results without starting a test, use `selftest --device <path> --status`.
+- **`selftest --wait` exits 1** when it gives up on a drive after 5 consecutive failed status checks.
+
+### Security
+- **`export-mock` and other drives' serials (#188):** exporting `/dev/nvme1` kept the `nvme list` entries for `/dev/nvme10`, `/dev/nvme11`, … with their serial numbers in clear text.
+- **`export-mock` and unreadable drives (#189):** when the scan recorded the serial as "Not Reported", the real serial read at export time stayed in the smartctl output text and `nvme_cli.id_ctrl.sn`.
+
+### Fixed
+- **`selftest --wait` (#182)** treated a failed status check as "complete": it printed "All self-tests completed!" and exited 0 while a test was still running.
+- **`selftest --wait -o json|csv` (#183)** printed the summary twice, so stdout was not valid JSON.
+- **`selftest` (#184)** never started new tests once any drive had a self-test log entry.
+- **Endurance under `abcdf` with `endurance_exceeded_grade: F` (#185):** a drive at exactly the maximum percentage used graded A/90 instead of F. The fail-gate is now ≥ maximum, like grades C and D.
+- **Ungraded drives (#186)** are no longer counted as Failed in the scan banner or "At risk" in the HTML summary. They get their own Ungraded count.
+- **`points_deducted` (#187)** counted banded and critical deductions, so the dashboard showed more points off than were subtracted (60 points on a 70/C drive).
+- **NVMe self-test device fallback (#190):** when `nvme list -o json` failed, namespaces and partitions were tested instead of controllers.
+- **`start-local-mock.sh --real-data` (#191)** still served sample data.
+- **Hardening (#192):** `--device /dev/nvme0n1p1` matches a scanned `/dev/nvme0n1`; vendor detection ignores case ("Samsung SSD 870 EVO" was UNKNOWN); `docker-up.sh` checks `--bench` before stopping the stack; a failed OpenSeaChest `.deb` install is no longer logged as installed; log colors no longer leak into other handlers; NVMe temperature thresholds of 0 are treated as not reported; a missing `transport_protocol` no longer crashes scoring.
+
 ## [0.14.0] - 2026-11-18
 
 A full review of the grading engine, reports, API, dashboard and packaging, plus a check of the spec against NVMe Base 2.4 and OCP 2.7. Several fixes change what a report shows or how a drive grades; read the upgrade notes before rolling this out.
