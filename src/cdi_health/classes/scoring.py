@@ -242,7 +242,7 @@ class HealthScoreCalculator:
         """
         score = 100
         deductions: list[ScoreDeduction] = []
-        protocol = device.get("transport_protocol", "").upper()
+        protocol = str(device.get("transport_protocol") or "").strip().upper()
 
         state_deductions = self._check_operational_state(device)
         deductions.extend(state_deductions)
@@ -329,7 +329,7 @@ class HealthScoreCalculator:
         attribute_grades: dict[str, dict] = {}
 
         # Get device protocol type and drive class (§5 age-cap table selection)
-        protocol = device.get("transport_protocol", "").upper()
+        protocol = str(device.get("transport_protocol") or "").strip().upper()
         drive_class = self._determine_drive_class(device)
 
         # ---- Stage 1: universal fail-gates (§4) ----
@@ -646,7 +646,7 @@ class HealthScoreCalculator:
                     attribute_grade=exceeded_grade,
                 )
             ]
-        if pct_used > threshold:
+        if pct_used > threshold or (attribute_grades is not None and pct_used >= threshold and exceeded_grade == "F"):
             return [
                 ScoreDeduction(
                     reason=f"{label[0].upper()}{label[1:]} exceeds threshold",
@@ -1888,6 +1888,10 @@ class HealthScoreCalculator:
         protocol = str(device.get("transport_protocol", "")).upper()
 
         if protocol == "NVME":
+            if drive_warning is not None and drive_warning <= 0:
+                drive_warning = None
+            if drive_max is not None and drive_max <= 0:
+                drive_max = None
             if drive_warning is not None and drive_max is not None and drive_warning >= drive_max:
                 drive_warning = max(drive_max - 5, 0)
             return drive_warning, drive_max
@@ -1946,7 +1950,7 @@ class HealthScoreCalculator:
         # protocol handlers; kept critical here to preserve that behavior).
         highest = self._coerce_temp_celsius(device.get("highest_temperature"))
         spec_max = self._coerce_temp_celsius(device.get("maximum_temperature"))
-        if highest is not None and spec_max is not None and highest > spec_max:
+        if highest is not None and spec_max is not None and spec_max > 0 and highest > spec_max:
             deductions.append(
                 ScoreDeduction(
                     reason="Highest recorded temperature exceeded specified maximum",

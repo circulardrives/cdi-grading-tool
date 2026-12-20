@@ -548,3 +548,110 @@ class TestSelfTestHoursPastSixteenBits:
             "nvme_self_test_log": {"entries": [{"self_test_result": {"value": 6}, "power_on_hours": 364}]},
         }
         assert self._history(device) == (0, 1)
+
+
+class TestEnduranceExceededGradeFAtMaximum:
+    @pytest.mark.parametrize("pu", [100, 101])
+    def test_grade_f_at_or_past_maximum(self, pu: int) -> None:
+        config = ThresholdConfig.get_instance()
+        config.set_grading_profile("abcdf")
+        config._config["nvme"]["endurance_exceeded_grade"] = "F"
+        try:
+            result = calculate_health_score(_nvme(pu=pu))
+        finally:
+            config._config["nvme"]["endurance_exceeded_grade"] = "C"
+        assert result.grade == "F"
+        assert result.score == 0
+        assert result.fail_gates
+
+    def test_grade_f_not_triggered_below_maximum(self) -> None:
+        config = ThresholdConfig.get_instance()
+        config.set_grading_profile("abcdf")
+        config._config["nvme"]["endurance_exceeded_grade"] = "F"
+        try:
+            result = calculate_health_score(_nvme(pu=99))
+        finally:
+            config._config["nvme"]["endurance_exceeded_grade"] = "C"
+        assert result.grade == "A"
+        assert result.score == 90
+        assert not result.fail_gates
+
+
+class TestNvmeZeroTemperatureThresholds:
+    def _device(self, **temps: int) -> dict:
+        device = _nvme(pu=0)
+        device.update(temps)
+        return device
+
+    def test_resolve_temperature_thresholds_treats_zero_as_unreported(self) -> None:
+        calc = HealthScoreCalculator()
+        assert calc._resolve_temperature_thresholds(
+            {"transport_protocol": "NVME", "warning_temperature": 0, "maximum_temperature": 0}
+        ) == (None, None)
+        assert calc._resolve_temperature_thresholds(
+            {"transport_protocol": "NVME", "warning_temperature": 0, "maximum_temperature": 85}
+        ) == (None, 85)
+        assert calc._resolve_temperature_thresholds(
+            {"transport_protocol": "NVME", "warning_temperature": 75, "maximum_temperature": 0}
+        ) == (75, None)
+
+    def test_zero_warning_and_max_thresholds_do_not_score(self) -> None:
+        ThresholdConfig.get_instance().set_grading_profile("abcdf")
+        result = calculate_health_score(
+            self._device(current_temperature=35, warning_temperature=0, maximum_temperature=0)
+        )
+        assert result.grade == "A"
+        assert result.score == 100
+        assert not result.fail_gates
+        assert not any(d.field == "current_temperature" for d in result.deductions)
+
+    def test_zero_warning_threshold_does_not_warn(self) -> None:
+        ThresholdConfig.get_instance().set_grading_profile("abcdf")
+        result = calculate_health_score(
+            self._device(current_temperature=50, warning_temperature=0, maximum_temperature=85)
+        )
+        assert result.grade == "A"
+        assert result.score == 100
+        assert not any(d.field == "current_temperature" for d in result.deductions)
+
+    def test_zero_max_threshold_does_not_make_temperature_critical(self) -> None:
+        ThresholdConfig.get_instance().set_grading_profile("abcdf")
+        result = calculate_health_score(
+            self._device(current_temperature=75, warning_temperature=70, maximum_temperature=0)
+        )
+        assert result.grade == "A"
+        assert result.score == 95
+        assert not result.fail_gates
+        temp_deductions = [d for d in result.deductions if d.field == "current_temperature"]
+        assert len(temp_deductions) == 1
+        assert temp_deductions[0].severity == "warning"
+
+    def test_zero_spec_max_ignored_for_historical_max(self) -> None:
+        ThresholdConfig.get_instance().set_grading_profile("abcdf")
+        result = calculate_health_score(self._device(highest_temperature=40, maximum_temperature=0))
+        assert result.grade == "A"
+        assert not result.fail_gates
+        assert not any(d.field == "highest_temperature" for d in result.deductions)
+
+
+class TestTransportProtocolNone:
+    @pytest.mark.parametrize("profile", ["abcdf", "binary"])
+    def test_none_transport_protocol_does_not_crash(self, profile: str) -> None:
+        ThresholdConfig.get_instance().set_grading_profile(profile)
+        device = {
+            "transport_protocol": None,
+            "smart_status": "PASSED",
+            "smart_data_readable": True,
+            "power_on_hours": 1000,
+            "reallocated_sectors": 0,
+            "pending_sectors": 0,
+            "uncorrectable_errors": 0,
+            "grown_defects": 0,
+            "uncorrected_errors": 0,
+            "percentage_used": 0,
+            "available_spare": 100,
+            "available_spare_threshold": 10,
+        }
+        result = calculate_health_score(device)
+        assert result.grade == "A"
+        assert result.score == 100
