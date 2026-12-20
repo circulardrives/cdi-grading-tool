@@ -199,3 +199,64 @@ class TestYAMLFormatter:
         result = formatter.format([sample_nvme_device])
         assert isinstance(result, str)
         assert len(result) > 0
+
+
+class TestBannerUngradedCounts:
+    """UNGRADED drives have no letter grade and are not counted as Failed."""
+
+    def test_ungraded_drive_is_not_counted_as_failed(self) -> None:
+        devices = [
+            {"health_score": 90, "health_grade": "A", "health_status": "Healthy"},
+            {
+                "health_score": None,
+                "health_grade": "UNGRADED",
+                "grading_status": "UNGRADED",
+                "health_status": "Ungraded",
+            },
+        ]
+        banner = "\n".join(TableFormatter()._format_banner(devices))
+        assert "Scanned: 2 devices" in banner
+        assert "Healthy: 1" in banner
+        assert "Failed: 0" in banner
+        assert "Ungraded: 1" in banner
+
+    def test_no_ungraded_segment_when_all_graded(self) -> None:
+        devices = [
+            {"health_score": 90, "health_grade": "A", "health_status": "Healthy"},
+            {"health_score": 20, "health_grade": "F", "health_status": "Failed"},
+        ]
+        banner = "\n".join(TableFormatter()._format_banner(devices))
+        assert "Healthy: 1" in banner
+        assert "Failed: 1" in banner
+        assert "Ungraded:" not in banner
+
+
+class TestReportSummaryStripUngraded:
+    """The HTML summary strip must not count UNGRADED drives as At risk."""
+
+    def test_ungraded_drive_is_not_counted_as_at_risk(self) -> None:
+        from cdi_health.classes.reporter import ReportGenerator
+
+        devices = [
+            {
+                "serial_number": "HEALTHY1",
+                "model_number": "Model H",
+                "transport_protocol": "ATA",
+                "health_score": 90,
+                "health_grade": "A",
+                "health_status": "Healthy",
+            },
+            {
+                "serial_number": "LOCKED1",
+                "model_number": "Model U",
+                "transport_protocol": "ATA",
+                "health_score": None,
+                "health_grade": "UNGRADED",
+                "grading_status": "UNGRADED",
+                "health_status": "Ungraded",
+            },
+        ]
+        html_content = ReportGenerator()._generate_html_content(devices)
+        assert '<span class="s-label">Healthy</span><span class="s-val">1</span>' in html_content
+        assert '<span class="s-label">At risk</span><span class="s-val">0</span>' in html_content
+        assert '<span class="s-label">Ungraded</span><span class="s-val">1</span>' in html_content

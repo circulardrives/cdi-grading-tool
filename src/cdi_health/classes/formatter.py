@@ -185,10 +185,13 @@ class TableFormatter(BaseFormatter):
 
         healthy = sum(1 for d in devices if _bucket(d) == "healthy")
         warning = sum(1 for d in devices if _bucket(d) == "warning")
-        failed = sum(1 for d in devices if _bucket(d) in ("failed", "ungraded"))
+        failed = sum(1 for d in devices if _bucket(d) == "failed")
+        ungraded = sum(1 for d in devices if _bucket(d) == "ungraded")
 
         title = "CDI Health Scanner"
         summary = f"Scanned: {len(devices)} devices | Healthy: {healthy} | Warning: {warning} | Failed: {failed}"
+        if ungraded:
+            summary += f" | Ungraded: {ungraded}"
 
         lines = [
             Symbols.BOX_TL + Symbols.BOX_H * (width - 2) + Symbols.BOX_TR,

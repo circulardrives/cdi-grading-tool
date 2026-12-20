@@ -276,7 +276,8 @@ class ReportGenerator:
 
         healthy = sum(1 for d in devices if self._score_bucket(d) == "healthy")
         warning = sum(1 for d in devices if self._score_bucket(d) == "warning")
-        failed = sum(1 for d in devices if self._score_bucket(d) in ("failed", "ungraded"))
+        failed = sum(1 for d in devices if self._score_bucket(d) == "failed")
+        ungraded = sum(1 for d in devices if self._score_bucket(d) == "ungraded")
 
         by_cat: dict[str, list[dict]] = {label: [] for label, _ in _REPORT_TABS}
         by_cat["Other"] = []
@@ -344,7 +345,7 @@ class ReportGenerator:
             </div>
         </header>
 
-{self._render_summary_strip(len(devices), healthy, warning, failed)}
+{self._render_summary_strip(len(devices), healthy, warning, failed, ungraded)}
 
 {panels_html}
 
@@ -402,13 +403,15 @@ class ReportGenerator:
             f"</div>"
         )
 
-    def _render_summary_strip(self, total: int, healthy: int, warning: int, failed: int) -> str:
+    def _render_summary_strip(self, total: int, healthy: int, warning: int, failed: int, ungraded: int = 0) -> str:
         cards = [
             self._summary_card("Total devices", total),
             self._summary_card("Healthy", healthy, "s-ok"),
             self._summary_card("Warning", warning, "s-warn"),
             self._summary_card("At risk", failed, "s-bad"),
         ]
+        if ungraded:
+            cards.append(self._summary_card("Ungraded", ungraded))
         return f"""        <section class="summary-strip" aria-label="Fleet summary">
             {"".join(cards)}
         </section>"""
