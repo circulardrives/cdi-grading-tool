@@ -315,3 +315,101 @@ class TestExplainCLI:
         out = capsys.readouterr().out
         assert "Grading Explainability" in out
         assert "Certification:" in out
+
+
+class TestPointsDeductedMatchesScoreArithmetic:
+    def test_banded_deductions_do_not_count_toward_points_deducted(self) -> None:
+        score = _score(
+            score=70,
+            grade="C",
+            status="Fair",
+            is_certified=False,
+            deductions=[
+                ScoreDeduction(
+                    reason="Reallocated sectors above threshold",
+                    points=30,
+                    severity="warning",
+                    field="reallocated_sectors",
+                    value=50,
+                    threshold=0,
+                    attribute_grade="C",
+                ),
+                ScoreDeduction(
+                    reason="Pending sectors above threshold",
+                    points=30,
+                    severity="warning",
+                    field="pending_sectors",
+                    value=20,
+                    threshold=0,
+                    attribute_grade="C",
+                ),
+            ],
+        )
+        fields = explanation_fields(score)
+        assert fields["points_deducted"] == 0
+        assert fields["grading_explanation"]["points_deducted"] == 0
+
+    def test_critical_deduction_does_not_count_toward_points_deducted(self) -> None:
+        score = _score(
+            score=0,
+            grade="F",
+            status="Failed",
+            is_certified=False,
+            deductions=[
+                ScoreDeduction(
+                    reason="SMART status failed",
+                    points=50,
+                    severity="critical",
+                    field="smart_status",
+                    value=False,
+                    threshold=True,
+                )
+            ],
+        )
+        assert explanation_fields(score)["points_deducted"] == 0
+
+    def test_mixed_deductions_only_unbanded_info_and_warning_count(self) -> None:
+        score = _score(
+            score=93,
+            grade="A",
+            status="Excellent",
+            is_certified=True,
+            deductions=[
+                ScoreDeduction(
+                    reason="Reallocated sectors above threshold",
+                    points=30,
+                    severity="warning",
+                    field="reallocated_sectors",
+                    value=50,
+                    threshold=0,
+                    attribute_grade="C",
+                ),
+                ScoreDeduction(
+                    reason="Temperature warning",
+                    points=5,
+                    severity="warning",
+                    field="current_temperature",
+                    value=72,
+                    threshold=70,
+                ),
+                ScoreDeduction(
+                    reason="High power-on hours",
+                    points=2,
+                    severity="info",
+                    field="power_on_hours",
+                    value=90000,
+                    threshold=80000,
+                ),
+                ScoreDeduction(
+                    reason="SMART status failed",
+                    points=50,
+                    severity="critical",
+                    field="smart_status",
+                    value=False,
+                    threshold=True,
+                ),
+            ],
+        )
+        fields = explanation_fields(score)
+        assert fields["points_deducted"] == 7
+        assert fields["grading_explanation"]["points_deducted"] == 7

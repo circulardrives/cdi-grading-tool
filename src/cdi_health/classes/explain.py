@@ -51,6 +51,15 @@ def deductions_to_dicts(deductions: list[ScoreDeduction]) -> list[dict[str, Any]
     return [deduction_to_dict(d) for d in deductions]
 
 
+def _arithmetic_points(deductions: list[ScoreDeduction]) -> int:
+    """Points actually subtracted from the score.
+
+    Only unbanded ``info``/``warning`` deductions are subtracted; banded
+    deductions set the grade band and critical deductions are fail-gates.
+    """
+    return sum(d.points for d in deductions if d.attribute_grade is None and d.severity in ("info", "warning"))
+
+
 def _is_failed_selftest(deduction: ScoreDeduction) -> bool:
     reason = deduction.reason.lower()
     return "failed" in reason and "self-test" in reason
@@ -109,7 +118,7 @@ def explanation_fields(score: HealthScore) -> dict[str, Any]:
 
     Suitable for JSON/YAML/API enrichment alongside ``HealthScore.to_dict()``.
     """
-    points_deducted = sum(d.points for d in score.deductions)
+    points_deducted = _arithmetic_points(score.deductions)
     return {
         "certification_rationale": certification_rationale(score),
         "certification_blockers": certification_blockers(score),
@@ -202,9 +211,7 @@ def format_device_explanation(device: dict[str, Any], score: HealthScore | None 
         lines.append("  Deductions: none")
     else:
         # Only non-band warning/info points are subtracted from the band base (#119).
-        arithmetic_points = sum(
-            d.points for d in score.deductions if d.attribute_grade is None and d.severity in ("info", "warning")
-        )
+        arithmetic_points = _arithmetic_points(score.deductions)
         band_n = sum(1 for d in score.deductions if d.attribute_grade is not None)
         summary_bits = [f"{len(score.deductions)} items"]
         if band_n:
