@@ -451,8 +451,6 @@ class NVMeSelfTest:
                 if device_path.startswith("/dev/nvme"):
                     # Find the controller (e.g., /dev/nvme0 from /dev/nvme0n1)
                     # Pattern: /dev/nvme<number>n<namespace>
-                    import re
-
                     match = re.match(r"(/dev/nvme\d+)", device_path)
                     if match:
                         controller = match.group(1)
@@ -464,14 +462,14 @@ class NVMeSelfTest:
         except Exception as e:
             # Fallback: try lsblk or /dev/nvme*
             import glob
-            import os
 
-            nvme_devices = []
+            nvme_devices = set()
             for path in glob.glob("/dev/nvme[0-9]*"):
-                # Check if it's a controller (not a namespace)
-                if os.path.exists(path) and not os.path.exists(f"{path}n1"):
-                    # It's likely a controller
-                    nvme_devices.append(path)
+                # Controller paths are /dev/nvmeN; derive the controller from
+                # namespace paths (/dev/nvmeNnM) too, ignoring partitions.
+                match = re.match(r"^(/dev/nvme\d+)(?:n\d+)?$", path)
+                if match:
+                    nvme_devices.add(match.group(1))
             return sorted(nvme_devices)
 
     @staticmethod
@@ -588,7 +586,11 @@ class NVMeSelfTest:
                 # Check if it's valid JSON
                 if output_str.strip().startswith("{"):
                     data = json.loads(output_str)
-                    return data
+                    # Raw nvme-cli JSON (e.g. "current operation") lacks the
+                    # 'in_progress' key callers expect; only accept JSON in
+                    # the shape get_current_status understands.
+                    if isinstance(data, dict) and "in_progress" in data:
+                        return data
             except json.JSONDecodeError:
                 pass
 

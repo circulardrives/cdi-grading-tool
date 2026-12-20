@@ -282,3 +282,182 @@ class TestExportMock:
         mock_export.assert_called_once()
         call_kw = mock_export.call_args.kwargs
         assert call_kw["anonymize"] is True
+
+
+import json
+from argparse import Namespace
+
+from cdi_health.cli import cmd_selftest
+
+
+def _selftest_args(**overrides):
+    args = Namespace(
+        verbose=False,
+        no_color=False,
+        device=None,
+        abort=False,
+        status=False,
+        type="short",
+        wait=False,
+        output="table",
+    )
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+def _handler_mock(*, in_progress=False, entries=None):
+    handler = MagicMock()
+    handler.get_current_status.return_value = {
+        "in_progress": in_progress,
+        "status": "short" if in_progress else "idle",
+    }
+    handler.get_results.return_value = {"entries": list(entries or [])}
+    handler.execute_short.return_value = MagicMock(return_code=0, errors=b"")
+    handler.execute_extended.return_value = MagicMock(return_code=0, errors=b"")
+    return handler
+
+
+_COMPLETED_ENTRY = {
+    "type_string": "Short",
+    "result": 0,
+    "result_string": "Passed",
+    "power_on_hours": 100,
+}
+
+
+class TestFilterDevicesByPathPartitions:
+    def test_partition_matches_namespace_dut(self) -> None:
+        devs = [{"dut": "/dev/nvme0n1"}]
+        assert _filter_devices_by_path(devs, "/dev/nvme0n1p1") == devs
+
+    def test_namespace_matches_partition_dut(self) -> None:
+        devs = [{"dut": "/dev/nvme0n1p1"}]
+        assert _filter_devices_by_path(devs, "/dev/nvme0n1") == devs
+
+    def test_controller_matches_partition(self) -> None:
+        assert _filter_devices_by_path([{"dut": "/dev/nvme0"}], "/dev/nvme0n1p1") == [{"dut": "/dev/nvme0"}]
+        assert _filter_devices_by_path([{"dut": "/dev/nvme0n1p1"}], "/dev/nvme0") == [{"dut": "/dev/nvme0n1p1"}]
+
+    def test_controller_does_not_match_bare_partition(self) -> None:
+        assert _filter_devices_by_path([{"dut": "/dev/nvme1"}], "/dev/nvme1p1") == []
+        assert _filter_devices_by_path([{"dut": "/dev/nvme1n1"}], "/dev/nvme1n10p1") == []
+
+
+class TestSelftestAllDevices:
+    def test_completed_history_still_starts_new_test(self, capsys) -> None:
+        old = _handler_mock(entries=[dict(_COMPLETED_ENTRY)])
+        new = _handler_mock()
+        with (
+            patch("cdi_health.cli.setup_logging"),
+            patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
+            patch("cdi_health.classes.devices.Device", side_effect=Exception("no device")),
+            patch("cdi_health.classes.nvme_selftest.NVMeSelfTest") as MockSelfTest,
+            patch("time.sleep"),
+        ):
+            MockSelfTest.find_supported_devices.return_value = [
+                {"device": "/dev/nvme0n1", "handler": old, "supported": True},
+                {"device": "/dev/nvme1n1", "handler": new, "supported": True},
+            ]
+            assert cmd_selftest(_selftest_args(output="json")) == 0
+        old.execute_short.assert_called_once()
+        new.execute_short.assert_called_once()
+        parsed = json.loads(capsys.readouterr().out)
+        assert all(r["test_in_progress"] for r in parsed)
+        assert all(not r["test_completed"] for r in parsed)
+
+    def test_in_progress_device_not_restarted_but_others_are(self) -> None:
+        running = _handler_mock(in_progress=True)
+        idle = _handler_mock()
+        with (
+            patch("cdi_health.cli.setup_logging"),
+            patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
+            patch("cdi_health.classes.devices.Device", side_effect=Exception("no device")),
+            patch("cdi_health.classes.nvme_selftest.NVMeSelfTest") as MockSelfTest,
+            patch("time.sleep"),
+        ):
+            MockSelfTest.find_supported_devices.return_value = [
+                {"device": "/dev/nvme0n1", "handler": running, "supported": True},
+                {"device": "/dev/nvme1n1", "handler": idle, "supported": True},
+            ]
+            assert cmd_selftest(_selftest_args(output="json")) == 0
+        running.execute_short.assert_not_called()
+        idle.execute_short.assert_called_once()
+
+
+class TestSelftestWait:
+    def _setup_wait(self, MockSelfTest, wait_handler, *, output="json"):
+        initial = _handler_mock()
+        MockSelfTest.find_supported_devices.return_value = [
+            {"device": "/dev/nvme0n1", "handler": initial, "supported": True}
+        ]
+        MockSelfTest.return_value = wait_handler
+        return initial
+
+    def test_transient_status_error_does_not_exit_early(self) -> None:
+        wait_handler = MagicMock()
+        wait_handler.get_current_status.side_effect = [
+            RuntimeError("boom"),
+            {"in_progress": True},
+            {"in_progress": False},
+        ]
+        wait_handler.get_results.return_value = {"entries": []}
+        with (
+            patch("cdi_health.cli.setup_logging"),
+            patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
+            patch("cdi_health.classes.devices.Device", side_effect=Exception("no device")),
+            patch("cdi_health.classes.nvme_selftest.NVMeSelfTest") as MockSelfTest,
+            patch("time.sleep"),
+        ):
+            self._setup_wait(MockSelfTest, wait_handler)
+            assert cmd_selftest(_selftest_args(wait=True, output="json")) == 0
+        assert wait_handler.get_current_status.call_count == 3
+
+    def test_five_consecutive_status_errors_mark_error_and_exit_nonzero(self, capsys) -> None:
+        wait_handler = MagicMock()
+        wait_handler.get_current_status.side_effect = RuntimeError("boom")
+        wait_handler.get_results.return_value = {"entries": []}
+        with (
+            patch("cdi_health.cli.setup_logging"),
+            patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
+            patch("cdi_health.classes.devices.Device", side_effect=Exception("no device")),
+            patch("cdi_health.classes.nvme_selftest.NVMeSelfTest") as MockSelfTest,
+            patch("time.sleep"),
+        ):
+            self._setup_wait(MockSelfTest, wait_handler)
+            assert cmd_selftest(_selftest_args(wait=True, output="json")) == 1
+        assert wait_handler.get_current_status.call_count == 5
+        parsed = json.loads(capsys.readouterr().out)
+        assert parsed[0]["test_error"]
+
+    def test_wait_json_prints_single_summary(self, capsys) -> None:
+        wait_handler = MagicMock()
+        wait_handler.get_current_status.return_value = {"in_progress": False}
+        wait_handler.get_results.return_value = {"entries": []}
+        with (
+            patch("cdi_health.cli.setup_logging"),
+            patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
+            patch("cdi_health.classes.devices.Device", side_effect=Exception("no device")),
+            patch("cdi_health.classes.nvme_selftest.NVMeSelfTest") as MockSelfTest,
+            patch("time.sleep"),
+        ):
+            self._setup_wait(MockSelfTest, wait_handler)
+            assert cmd_selftest(_selftest_args(wait=True, output="json")) == 0
+        out = capsys.readouterr().out
+        assert len(json.loads(out)) == 1
+        assert out.count('"device"') == 1
+
+    def test_wait_csv_prints_single_header(self, capsys) -> None:
+        wait_handler = MagicMock()
+        wait_handler.get_current_status.return_value = {"in_progress": False}
+        wait_handler.get_results.return_value = {"entries": []}
+        with (
+            patch("cdi_health.cli.setup_logging"),
+            patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
+            patch("cdi_health.classes.devices.Device", side_effect=Exception("no device")),
+            patch("cdi_health.classes.nvme_selftest.NVMeSelfTest") as MockSelfTest,
+            patch("time.sleep"),
+        ):
+            self._setup_wait(MockSelfTest, wait_handler, output="csv")
+            assert cmd_selftest(_selftest_args(wait=True, output="csv")) == 0
+        assert capsys.readouterr().out.count("device,model,serial") == 1
