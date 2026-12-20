@@ -46,10 +46,16 @@ class ColoredFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         """Format log record with colors."""
         # Check if output is a TTY before adding colors
-        if hasattr(sys.stderr, "isatty") and sys.stderr.isatty():
-            levelname = record.levelname
-            if levelname in self.COLORS:
-                record.levelname = f"{self.COLORS[levelname]}{levelname}{self.RESET}"
+        if hasattr(sys.stderr, "isatty") and sys.stderr.isatty() and record.levelname in self.COLORS:
+            # Colorize only for this handler: restore the original levelname
+            # afterwards so other handlers formatting the same record do not
+            # see the ANSI codes.
+            original_levelname = record.levelname
+            record.levelname = f"{self.COLORS[original_levelname]}{original_levelname}{self.RESET}"
+            try:
+                return super().format(record)
+            finally:
+                record.levelname = original_levelname
         return super().format(record)
 
 

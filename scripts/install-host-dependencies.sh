@@ -203,6 +203,9 @@ install_openseachest_from_seagate() {
   log "Fetching Seagate OpenSeaChest ${tag} (${deb_file})"
   if curl -fsSL -o "${tmpdir}/${deb_file}" "$url"; then
     dpkg -i "${tmpdir}/${deb_file}" || apt-get install -f -y
+    # apt-get -f can "succeed" by removing the half-installed package.
+    command -v openSeaChest_Basics >/dev/null 2>&1 ||
+      die "OpenSeaChest ${tag} .deb did not install (openSeaChest_Basics not found)"
     log "Installed OpenSeaChest ${tag} from Seagate .deb"
     return
   fi

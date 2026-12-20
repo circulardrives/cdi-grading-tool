@@ -607,10 +607,14 @@ class Device:
         :return: a brand if it exists
         """
 
+        # Compare case-insensitively: model strings arrive in mixed case
+        # (e.g. "Samsung SSD 870 EVO 500GB", "Micron_5300_...").
+        model_upper = (model or "").upper()
+
         # Loop Brands
         for brand in KNOWN_BRANDS:
             # If Brand equals Model
-            if brand in model:
+            if brand.upper() in model_upper:
                 # Return Brand
                 return brand
 
@@ -626,6 +630,9 @@ class Device:
         Todo - Add more known Model Numbers that start with XXX - helps with ATA devices that don't share a Vendor in the Model Number
         """
 
+        # Compare case-insensitively against upper-cased prefixes.
+        model_upper = (model or "").upper()
+
         """
         HPE Devices
         """
@@ -640,7 +647,7 @@ class Device:
         # Loop HPE prefixes
         for prefix in hpe_list:
             # If Starts with Prefix and has 3 Digits after the first two letters...
-            if model.startswith(prefix) and len(model) >= 5 and model[2:5].isdigit():
+            if model_upper.startswith(prefix.upper()) and len(model_upper) >= 5 and model_upper[2:5].isdigit():
                 # Return HPE
                 return "HPE"
 
@@ -654,7 +661,7 @@ class Device:
         ]
 
         for prefix in hgst_devices:
-            if model.startswith(prefix):
+            if model_upper.startswith(prefix.upper()):
                 return "HGST"
 
         """
@@ -668,7 +675,7 @@ class Device:
 
         # Loop
         for prefix in intel_devices:
-            if model.startswith(prefix):
+            if model_upper.startswith(prefix.upper()):
                 return "Intel"
 
         """
@@ -684,7 +691,7 @@ class Device:
 
         # Loop
         for prefix in samsung_devices:
-            if model.startswith(prefix):
+            if model_upper.startswith(prefix.upper()):
                 return "Samsung"
 
         """
@@ -699,7 +706,7 @@ class Device:
 
         # Loop
         for prefix in seagate_devices:
-            if model.startswith(prefix):
+            if model_upper.startswith(prefix.upper()):
                 return "Seagate"
 
         """
@@ -712,7 +719,7 @@ class Device:
         ]
 
         for prefix in toshiba_devices:
-            if model.startswith(prefix):
+            if model_upper.startswith(prefix.upper()):
                 return "Toshiba"
 
         """
@@ -725,7 +732,7 @@ class Device:
         ]
 
         for prefix in wdc_devices:
-            if model.startswith(prefix):
+            if model_upper.startswith(prefix.upper()):
                 return "Western Digital"
 
         # No match, return None
