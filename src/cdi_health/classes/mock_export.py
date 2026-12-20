@@ -72,8 +72,10 @@ def anonymize_json(data: dict[str, Any], index: int, original_serial: str | None
     """Anonymize sensitive data in smartctl JSON."""
     data = json.loads(json.dumps(data))
 
-    if original_serial is None:
-        original_serial = str(data.get("serial_number", ""))
+    if not original_serial or original_serial == "Not Reported":
+        original_serial = str(data.get("serial_number", "") or "")
+        if original_serial == "Not Reported":
+            original_serial = ""
 
     anonymized_serial = anonymize_serial(original_serial, index) if original_serial else f"MOCK{index:06d}"
 
@@ -130,13 +132,14 @@ def deep_replace_str(obj: Any, old: str, new: str) -> Any:
 def _filter_nvme_list_for_device(list_data: dict[str, Any], dut: str) -> dict[str, Any]:
     """Keep only ``Devices`` entries for this controller or namespace (privacy + size)."""
     ctrl = nvme_controller_from_dut(dut)
+    namespace_pattern = re.escape(ctrl) + r"n\d+(p\d+)?$"
     devices = list_data.get("Devices") or []
     kept: list[Any] = []
     for d in devices:
         if not isinstance(d, dict):
             continue
         path = str(d.get("DevicePath", ""))
-        if path == dut or path.startswith(ctrl):
+        if path == dut or path == ctrl or re.match(namespace_pattern, path):
             kept.append(d)
     out = {k: v for k, v in list_data.items() if k != "Devices"}
     out["Devices"] = kept
@@ -331,6 +334,8 @@ def export_mock_snapshots_to_dir(
                 continue
 
             original_serial = str(device_info.get("serial_number", ""))
+            if not original_serial or original_serial == "Not Reported":
+                original_serial = ""
             payload = json.loads(json.dumps(smartctl_data))
 
             if protocol == "nvme":
@@ -342,10 +347,24 @@ def export_mock_snapshots_to_dir(
                     prog("  (nvme-cli not in PATH; smartctl-only export for this NVMe device)")
 
             if anonymize:
-                payload = anonymize_json(payload, index, original_serial)
-                if "nvme_cli" in payload and original_serial:
-                    anon_s = anonymize_serial(original_serial, index)
-                    payload["nvme_cli"] = deep_replace_str(payload["nvme_cli"], original_serial, anon_s)
+                fallback_serial = str(smartctl_data.get("serial_number", "") or "")
+                if fallback_serial == "Not Reported":
+                    fallback_serial = ""
+                effective_serial = original_serial or fallback_serial
+                payload = anonymize_json(payload, index, effective_serial or None)
+                serials_to_redact: list[str] = []
+                for candidate in (original_serial, fallback_serial):
+                    if candidate and candidate != "Not Reported" and candidate not in serials_to_redact:
+                        serials_to_redact.append(candidate)
+                nvme_cli = payload.get("nvme_cli")
+                if isinstance(nvme_cli, dict):
+                    id_ctrl = nvme_cli.get("id_ctrl")
+                    if isinstance(id_ctrl, dict):
+                        sn = str(id_ctrl.get("sn", "") or "")
+                        if sn and sn != "Not Reported" and sn not in serials_to_redact:
+                            serials_to_redact.append(sn)
+                for real_serial in serials_to_redact:
+                    payload = deep_replace_str(payload, real_serial, anonymize_serial(real_serial, index))
 
             # NVMeProtocol reads top-level ``ocp_smart_log``; mirror from nvme-cli bundle for mock replay
             nv = payload.get("nvme_cli")
