@@ -72,6 +72,9 @@ export type DeviceRecord = {
   health_grade?: string
   health_status?: string
   is_certified?: boolean
+  cdi_grade?: string
+  cdi_certified?: boolean
+  cdi_eligible?: boolean
   // Revert Standard grading fields (scoring.HealthScore.to_dict / revert.revert_fields).
   // All optional: older APIs and cached scans may omit them.
   certification?: CertificationValue | string | null

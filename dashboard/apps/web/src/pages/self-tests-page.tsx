@@ -74,6 +74,20 @@ function useBenchOptions() {
 }
 
 export function SelfTestsPage() {
+  const { useMockData } = useMockDataSettings()
+  if (useMockData) {
+    return (
+      <EmptyState
+        icon={<ActivityIcon aria-hidden="true" />}
+        title="Self-tests are disabled in Demo mode"
+        description="Turn off Demo mode to check real drives or start a test. Tests already running on a bench will continue."
+      />
+    )
+  }
+  return <LiveSelfTests />
+}
+
+function LiveSelfTests() {
   const [params, setParams] = useSearchParams()
   const { options, scopeId, fleetDevices, loading, unreachable, retry } =
     useBenchOptions()
@@ -177,7 +191,6 @@ function BenchSelfTests({
   status: string
   preselectSerial: string | null
 }) {
-  const { useMockData } = useMockDataSettings()
   const {
     drives,
     statusDevices,
@@ -251,12 +264,6 @@ function BenchSelfTests({
           {machineId ? name : "This bench"} doesn't see any NVMe drives to test
           right now. Check the drives are seated and the NVMe tools are
           installed there, then scan again.
-        </Note>
-      ) : null}
-
-      {useMockData ? (
-        <Note tone="info">
-          Demo mode is on. Self-tests still run on the bench's real drives.
         </Note>
       ) : null}
 

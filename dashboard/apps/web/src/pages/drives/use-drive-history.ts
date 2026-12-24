@@ -7,6 +7,7 @@ import { useQueries, useQuery } from "@tanstack/react-query"
 
 import { gradeOf, type GradeLetter } from "@/components/ui-cdi"
 import { getHistory, listHistory } from "@/lib/api"
+import { historicalDrive } from "@/lib/drive-history"
 import { toNumber } from "@/lib/drive-names"
 import { queryKeys } from "@/lib/query-keys"
 import type { HistorySummary } from "@/lib/types"
@@ -27,7 +28,7 @@ export type DriveHistoryEntry = {
 }
 
 export type DriveHistory = {
-  /** Newest saved scan of the drive's bench (for the scan report). */
+  /** Newest saved scan confirmed to contain this drive. */
   latestScanId: string | null
   /** Newest first; only scans that contain this drive. */
   entries: DriveHistoryEntry[]
@@ -77,12 +78,7 @@ export function useDriveHistory(
     if (!detail) {
       return
     }
-    const matches = detail.devices.filter(
-      (device) =>
-        String(device.serial_number ?? "").trim() === serial && serial !== ""
-    )
-    const device =
-      matches.find((d) => d.dut === devicePath) ?? matches[0] ?? null
+    const device = historicalDrive(detail.devices, serial, devicePath)
     if (device) {
       entries.push({
         scanId: scan.id,
@@ -95,7 +91,9 @@ export function useDriveHistory(
   })
 
   return {
-    latestScanId: scans[0]?.id ?? null,
+    latestScanId: details.some((query) => query.isLoading)
+      ? null
+      : (entries[0]?.scanId ?? null),
     entries,
     scansChecked: scans.length,
     isLoading: listQuery.isLoading || details.some((query) => query.isLoading),

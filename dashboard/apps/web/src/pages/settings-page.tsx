@@ -85,8 +85,7 @@ export function SettingsPage() {
           </div>
           {useMockData ? (
             <Note tone="warn">
-              Demo mode is on. Scans load sample drives; nothing is read from
-              real benches.
+              Scans use sample drives. Live self-test controls are disabled.
             </Note>
           ) : null}
         </PageSection>

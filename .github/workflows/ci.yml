@@ -126,6 +126,7 @@ jobs:
           bun install --frozen-lockfile
           bun run lint
           bun run typecheck
+          bun test apps/web/tests
           bun run build
 
   smoke-wheel:

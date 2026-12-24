@@ -2,8 +2,11 @@
 import * as React from "react"
 
 import { appConfig } from "@/lib/config"
-
-const STORAGE_KEY = "cdi-use-mock-data"
+import {
+  readStoredMockData,
+  writeStoredMockData,
+  onMockModeChange,
+} from "@/lib/mock-mode"
 
 type MockDataSettingsState = {
   useMockData: boolean
@@ -14,30 +17,6 @@ type MockDataSettingsState = {
 const MockDataSettingsContext = React.createContext<
   MockDataSettingsState | undefined
 >(undefined)
-
-function readStoredMockData(): boolean {
-  // The static demo is all sample data already; the API-side switch is off.
-  if (__CDI_DEMO__) {
-    return false
-  }
-  try {
-    return localStorage.getItem(STORAGE_KEY) === "1"
-  } catch {
-    return false
-  }
-}
-
-function writeStoredMockData(enabled: boolean): void {
-  try {
-    if (enabled) {
-      localStorage.setItem(STORAGE_KEY, "1")
-    } else {
-      localStorage.removeItem(STORAGE_KEY)
-    }
-  } catch {
-    /* ignore storage failures */
-  }
-}
 
 export function MockDataProvider({ children }: { children: React.ReactNode }) {
   const [useMockData, setUseMockDataState] = React.useState(readStoredMockData)
@@ -55,11 +34,7 @@ export function MockDataProvider({ children }: { children: React.ReactNode }) {
       return
     }
     const handleStorageChange = (event: StorageEvent) => {
-      if (event.storageArea !== localStorage || event.key !== STORAGE_KEY) {
-        return
-      }
-
-      setUseMockDataState(event.newValue === "1")
+      onMockModeChange(event, setUseMockDataState)
     }
 
     window.addEventListener("storage", handleStorageChange)
