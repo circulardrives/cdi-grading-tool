@@ -327,6 +327,11 @@ class TestFindNewEntry:
         after = [self._e(result=7, poh=101)] + before[:19]
         assert nst.find_new_entry(before, after)["result"] == 7
 
+    def test_truncated_log_cannot_confirm_a_new_result(self) -> None:
+        before = [self._e(poh=7), self._e(poh=6)]
+        assert nst.find_new_entry(before, before[:1]) is None
+        assert nst.find_new_entry(before, [before[0], self._e(poh=3)]) is None
+
     def test_wrong_code_rejected(self) -> None:
         assert nst.find_new_entry([], [self._e(code=2)], expected_code=1) is None
 
@@ -516,10 +521,10 @@ class TestCmdSelftestScanWait:
         ):
             cls.find_supported_devices.return_value = supported
             rc = cmd_selftest(_args(device=None))
-        assert rc == 0
+        assert rc == 1  # both the failed and unconfirmed outcomes below are non-success
         out = capsys.readouterr().out
         # With --wait only the final JSON summary is printed (#183).
-        return json.loads(out[out.rindex("\n[") + 1 :])
+        return json.loads(out)
 
     def test_empty_log_after_test_is_unknown_not_pass(self, capsys: pytest.CaptureFixture[str]) -> None:
         result = self._run(_handler([[]]), capsys)[0]
@@ -530,8 +535,8 @@ class TestCmdSelftestScanWait:
 
     def test_new_failed_entry_reported_failed(self, capsys: pytest.CaptureFixture[str]) -> None:
         new = nst._make_entry(5, 1, power_on_hours=42)
-        # scan read, pre-start baseline read, then the finished test's entry
-        result = self._run(_handler([[], [], [new]]), capsys)[0]
+        # Pre-start baseline followed by the finished test entry.
+        result = self._run(_handler([[], [new]]), capsys)[0]
         assert result["test_failed"] is True
         assert result["test_passed"] is False
         assert result["last_test_date"] == "POH 42"

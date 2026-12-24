@@ -23,8 +23,7 @@ import collections
 import os
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -39,10 +38,16 @@ from cdi_health.api.schemas import (
     SelfTestStartRequest,
 )
 from cdi_health.classes.config import ThresholdConfig, get_default_config_path
-from cdi_health.classes.explain import attach_explanation
-from cdi_health.classes.nvme_selftest import NVMeSelfTest, classify_result, validate_nvme_device_path
+from cdi_health.classes.nvme_selftest import (
+    CODE_EXTENDED,
+    CODE_SHORT,
+    MAX_STATUS_FAILURES,
+    NVMeSelfTest,
+    classify_result,
+    validate_nvme_device_path,
+    wait_for_new_entry,
+)
 from cdi_health.classes.reporter import ReportGenerator, format_scan_time
-from cdi_health.classes.scoring import HealthScoreCalculator
 from cdi_health.cli import (
     _filter_devices_by_path,
     check_prerequisites,
@@ -59,10 +64,6 @@ NO_SAVED_SCANS_DETAIL = "No saved scans to report on — run Scan all hosts firs
 ALLOWED_DATA_PATHS_ENV = "CDI_HEALTH_API_ALLOWED_DATA_PATHS"
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
 SYSTEM_CONFIG_DIR = Path("/etc/cdi-health")
-
-# Guards the brief window in which the process-global ThresholdConfig
-# singleton is swapped so a scoring engine can bind a per-request config.
-_THRESHOLDS_LOCK = threading.RLock()
 
 
 def utc_now() -> datetime:
@@ -355,29 +356,9 @@ def build_threshold_config(
     return threshold_config
 
 
-@contextmanager
-def scoped_thresholds(threshold_config: ThresholdConfig) -> Iterator[ThresholdConfig]:
-    """
-    Temporarily install ``threshold_config`` as the global thresholds singleton.
-
-    Scoring classes bind ``get_config()`` once at construction, so only
-    construct them inside this block; the previous global is always restored
-    and the swap is serialized so concurrent requests cannot observe each
-    other's thresholds.
-    """
-    with _THRESHOLDS_LOCK:
-        previous = ThresholdConfig._instance
-        ThresholdConfig._instance = threshold_config
-        try:
-            yield threshold_config
-        finally:
-            ThresholdConfig._instance = previous
-
-
 def report_generator_for(threshold_config: ThresholdConfig, *, preserve_grades: bool = False) -> ReportGenerator:
-    """Return a ReportGenerator whose scoring engine uses ``threshold_config``."""
-    with scoped_thresholds(threshold_config):
-        return ReportGenerator(preserve_grades=preserve_grades)
+    """Bind the policy to this request without changing process-wide defaults."""
+    return ReportGenerator(preserve_grades=preserve_grades, config=threshold_config)
 
 
 def _enrich_devices_with_scores(
@@ -560,6 +541,8 @@ def run_selftest_start(
 
     results: list[dict[str, Any]] = []
     handlers: dict[str, NVMeSelfTest] = {}
+    baselines: dict[str, list | None] = {}
+    expected_code = CODE_SHORT if request.test_type == "short" else CODE_EXTENDED
 
     for target in targets:
         device_path = target.get("device")
@@ -584,6 +567,13 @@ def run_selftest_start(
         if not supported or handler is None:
             results.append(entry)
             continue
+
+        if request.wait:
+            try:
+                baselines[device_path] = handler.get_results()["entries"]
+            except Exception:
+                # Without a baseline a later pass might be historical.
+                baselines[device_path] = None
 
         try:
             cmd = handler.execute_short() if request.test_type == "short" else handler.execute_extended()
@@ -615,8 +605,9 @@ def run_selftest_start(
         deadline = time.monotonic() + request.timeout_seconds
         pending = {r["device"] for r in results if r.get("started") and r.get("in_progress")}
 
+        failures: collections.Counter[str] = collections.Counter()
         while pending and time.monotonic() < deadline:
-            time.sleep(request.poll_interval_seconds)
+            time.sleep(min(request.poll_interval_seconds, max(0, deadline - time.monotonic())))
             for result in results:
                 device_path = result["device"]
                 if device_path not in pending:
@@ -627,25 +618,42 @@ def run_selftest_start(
                     continue
                 try:
                     status = handler.get_current_status()
-                    result["status"] = status.get("status", "unknown")
-                    in_progress = bool(status.get("in_progress", False))
-                    result["in_progress"] = in_progress
-                    if in_progress:
-                        continue
+                    in_progress = status["in_progress"]
+                except Exception as exc:
+                    failures[device_path] += 1
+                    if failures[device_path] >= MAX_STATUS_FAILURES:
+                        result.update(status="status_check_failed", error=str(exc), in_progress=False)
+                        pending.discard(device_path)
+                    continue
 
-                    result["completed"] = True
-                    pending.discard(device_path)
-                    outcome = _read_selftest_outcome(handler)
-                    result.update(outcome)
+                failures[device_path] = 0
+                result["status"] = status.get("status", "unknown")
+                result["in_progress"] = in_progress
+                if in_progress:
+                    continue
+
+                pending.discard(device_path)
+                result["completed"] = True
+                recent: list[dict] = []
+                latest = wait_for_new_entry(
+                    handler, baselines[device_path], expected_code, deadline=deadline, recent=recent
+                )
+                result["recent_results"] = [_serialize_selftest_entry(e) for e in recent[:5]]
+                result["latest_result"] = None
+                outcome = classify_result(latest.get("result")) if latest else "unknown"
+                if latest is None or outcome not in ("passed", "failed", "aborted"):
+                    result["status"] = "result_unknown"
+                    result["error"] = "No confirmed new result for this test in Log Page 06h"
+                    continue
+                result[outcome] = True
+                result["latest_result"] = _serialize_selftest_entry(latest)
+                try:
                     last_test = handler.get_last_test_date()
                     if last_test:
                         result["last_test_date"] = last_test.isoformat()
-                except Exception as exc:
-                    result["in_progress"] = False
-                    result["completed"] = True
-                    result["status"] = "status_check_failed"
-                    result["error"] = str(exc)
-                    pending.discard(device_path)
+                except Exception:
+                    # A timestamp estimate is optional and cannot invalidate a result.
+                    pass
 
         if pending:
             for result in results:

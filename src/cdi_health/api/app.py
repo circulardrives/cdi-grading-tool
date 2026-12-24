@@ -92,6 +92,7 @@ from cdi_health.api.security import (
     warn_if_auth_disabled,
 )
 from cdi_health.api.services import (
+    DEFAULT_MOCK_DATA_ENV,
     LOCAL_HOST_NAME,
     NO_SAVED_SCANS_DETAIL,
     abort_selftest,
@@ -894,8 +895,14 @@ def create_app() -> FastAPI:
             raise _invalid_remote_response(machine)
         return {**payload, "machine_id": machine["id"]}
 
+    def _require_live_selftests() -> None:
+        # A mock server must never forward commands to a real bench either.
+        if os.getenv(DEFAULT_MOCK_DATA_ENV):
+            raise HTTPException(status_code=403, detail="Self-tests are disabled while the API uses mock data.")
+
     @app.post("/api/v1/selftests", response_model=JobResponse)
     def start_selftests(request: SelfTestStartRequest, _: None = Depends(verify_api_token)) -> JobResponse:
+        _require_live_selftests()
         runtime = app.state.runtime
         remote = _remote_machine_for(request.machine_id)
         if remote is not None:
@@ -963,6 +970,7 @@ def create_app() -> FastAPI:
                 SelfTestAbortRequest(device=device)
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail="Invalid device path") from exc
+        _require_live_selftests()
         remote = _remote_machine_for(machine_id)
         if remote is not None:
             payload = _forward_call(remote, "GET", "/api/v1/selftests/status", query={"device": device})
@@ -974,6 +982,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/v1/selftests/abort")
     def selftest_abort(request: SelfTestAbortRequest, _: None = Depends(verify_api_token)) -> dict:
+        _require_live_selftests()
         remote = _remote_machine_for(request.machine_id)
         if remote is not None:
             payload = _forward_call(remote, "POST", "/api/v1/selftests/abort", body={"device": request.device})

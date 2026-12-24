@@ -287,6 +287,23 @@ def is_ungraded(device: dict) -> bool:
     return device.get("grading_status") == STATUS_UNGRADED or bool(ungraded_reasons(device))
 
 
+def score_bucket(device: dict) -> str:
+    """Group by the assigned grade, falling back to default bands for old score-only data."""
+    if is_ungraded(device):
+        return "ungraded"
+    grade = device.get("final_grade") or device.get("health_grade")
+    if grade in ("A", "B"):
+        return "healthy"
+    if grade in ("C", "D"):
+        return "warning"
+    if grade == "F":
+        return "failed"
+    score = _int_or_none(device.get("health_score"))
+    if score is None or grade in (UNGRADED_GRADE, "U"):
+        return "ungraded"
+    return "healthy" if score >= 75 else "warning" if score >= 40 else "failed"
+
+
 def ungraded_rationale(reasons: list[str]) -> str:
     """The one sentence every output shows in place of a grade (§15)."""
     return "Not graded: " + "; ".join(reasons) + ". Drive requires manual review before disposition."
@@ -363,7 +380,7 @@ def missing_defect_data(device: dict) -> list[str]:
     return missing
 
 
-def warning_flags(device: dict) -> list[str]:
+def warning_flags(device: dict, *, endurance_limit: int | None = None) -> list[str]:
     """§15 warning flags (non-fatal anomalies that must surface in output)."""
     flags: list[str] = []
     for flag in device.get("warning_flags") or []:
@@ -381,19 +398,19 @@ def warning_flags(device: dict) -> list[str]:
         flags.append(FLAG_POH_NOT_REPORTED)
     if missing_defect_data(device) and FLAG_MISSING_DEFECT_DATA not in flags:
         flags.append(FLAG_MISSING_DEFECT_DATA)
-    if _endurance_exceeded(device) and FLAG_ENDURANCE_EXCEEDED not in flags:
+    if _endurance_exceeded(device, endurance_limit) and FLAG_ENDURANCE_EXCEEDED not in flags:
         flags.append(FLAG_ENDURANCE_EXCEEDED)
     return flags
 
 
-def _endurance_exceeded(device: dict) -> bool:
+def _endurance_exceeded(device: dict, endurance_limit: int | None = None) -> bool:
     """True when an SSD reports percentage used at/past rated endurance (#133)."""
     from cdi_health.classes.config import get_config
 
     for key in ("ssd_percentage_used_endurance", "percentage_used"):
         value = _int_or_none(device.get(key))
         if value is not None and value >= 0:
-            return value >= get_config().maximum_ssd_percentage_used
+            return value >= (get_config().maximum_ssd_percentage_used if endurance_limit is None else endurance_limit)
     return False
 
 
@@ -431,7 +448,7 @@ def _smart_reset_suspected(device: dict) -> bool:
     return max(reallocated, grown, pending, uncorrectable) > 0
 
 
-def revert_fields(device: dict, score: Any = None) -> dict[str, Any]:
+def revert_fields(device: dict, score: Any = None, *, endurance_limit: int | None = None) -> dict[str, Any]:
     """
     Build the full Revert Standard §13/§15 per-drive output payload.
 
@@ -459,7 +476,7 @@ def revert_fields(device: dict, score: Any = None) -> dict[str, Any]:
         "drive_class": drive_class(device, score),
         "grading_status": STATUS_UNGRADED if ungraded else STATUS_GRADED,
         "ungraded_reasons": reasons,
-        "warning_flags": warning_flags(device),
+        "warning_flags": warning_flags(device, endurance_limit=endurance_limit),
         "attribute_grades": {} if ungraded else attribute_grades(score, device),
         # Stage 2 / Stage 3 intermediate grades and §12.5 multi-factor flag:
         # populated by the scoring engine when available, otherwise None.
@@ -472,6 +489,13 @@ def revert_fields(device: dict, score: Any = None) -> dict[str, Any]:
         "revert_certified": "false" if ungraded else revert_certified(score, device),
         "recommended_use": recommended_use(final_grade),
     }
+
+    # Device initialization may have used another profile. Keep legacy
+    # aliases in sync with the final decision when grading a fresh scan.
+    if score is not None:
+        fields["cdi_grade"] = "U" if ungraded else final_grade
+        fields["cdi_certified"] = not ungraded and bool(getattr(score, "is_certified", False))
+        fields["cdi_eligible"] = fields["revert_eligible"]
 
     if ungraded:
         rationale = ungraded_rationale(reasons)

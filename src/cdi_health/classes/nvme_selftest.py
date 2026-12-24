@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -284,7 +285,9 @@ def parse_self_test_log_text(text: str) -> dict[str, Any] | None:
     op_match = re.search(r"Current operation\s*:\s*(\S+)", text, re.IGNORECASE)
     if not op_match:
         return None
-    op_raw = _parse_int(op_match.group(1)) or 0
+    op_raw = _parse_int(op_match.group(1))
+    if op_raw is None:
+        return None
     op_value = op_raw & 0x0F
     comp_match = re.search(r"Current Completion\s*:\s*(\S+)", text, re.IGNORECASE)
     completion = (_parse_int(comp_match.group(1)) or 0) & 0x7F if comp_match else 0
@@ -370,8 +373,42 @@ def find_new_entry(
             return None
     before_keys = [_entry_key(e) for e in before]
     after_keys = [_entry_key(e) for e in after]
-    if len(after_keys) > len(before_keys) or after_keys != before_keys:
+    # A truncated log or a change only in older entries is not a new test.
+    if len(after_keys) > len(before_keys) or (
+        len(after_keys) == len(before_keys) and after_keys != before_keys and after_keys[1:] == before_keys[:-1]
+    ):
         return newest
+    return None
+
+
+MAX_STATUS_FAILURES = 5
+
+
+def wait_for_new_entry(
+    handler: NVMeSelfTest,
+    baseline: list | None,
+    expected_code: int | None,
+    *,
+    deadline: float | None = None,
+    recent: list[dict] | None = None,
+) -> dict | None:
+    """Allow a short log update delay without ever accepting a previous result."""
+    if baseline is None:
+        return None
+    for delay in (0, 1, 2, 3):
+        if deadline is not None and time.monotonic() + delay >= deadline:
+            break
+        if delay:
+            time.sleep(delay)
+        try:
+            entries = handler.get_results()["entries"]
+        except Exception:
+            continue
+        if recent is not None:
+            recent[:] = entries
+        entry = find_new_entry(baseline, entries, expected_code)
+        if entry is not None:
+            return entry
     return None
 
 
@@ -437,7 +474,7 @@ class NVMeSelfTest:
             cmd.run()
 
             if cmd.return_code != 0:
-                return []
+                raise CommandException("nvme list failed")
 
             output_str = cmd.output.decode("utf-8") if isinstance(cmd.output, bytes) else cmd.output
             data = json.loads(output_str)
@@ -459,8 +496,8 @@ class NVMeSelfTest:
                             seen_controllers.add(controller)
 
             return sorted(devices)
-        except Exception as e:
-            # Fallback: try lsblk or /dev/nvme*
+        except Exception:
+            # Fall back to controller names from /dev.
             import glob
 
             nvme_devices = set()
@@ -589,7 +626,7 @@ class NVMeSelfTest:
                     # Raw nvme-cli JSON (e.g. "current operation") lacks the
                     # 'in_progress' key callers expect; only accept JSON in
                     # the shape get_current_status understands.
-                    if isinstance(data, dict) and "in_progress" in data:
+                    if isinstance(data, dict) and isinstance(data.get("in_progress"), bool):
                         return data
             except json.JSONDecodeError:
                 pass
@@ -606,10 +643,10 @@ class NVMeSelfTest:
             # Parse text output - nvme-cli returns:
             # "no self test running" when no test
             # "progress X%" when test is running
+            if re.search(r"\bno self[- ]test\b|\bnot (?:running|in progress)\b", output_lower):
+                return {"status": 0, "message": "No self-test in progress", "in_progress": False}
             if "progress" in output_lower:
                 # Extract percentage if available
-                import re
-
                 percent_match = re.search(r"(\d+)%", output_str)
                 percent = int(percent_match.group(1)) if percent_match else 0
 
@@ -620,12 +657,6 @@ class NVMeSelfTest:
                     "message": f"Self-test in progress ({percent}%)",
                     "percent": percent,
                     "in_progress": True,
-                }
-            elif "no self test" in output_lower or "not running" in output_lower:
-                return {
-                    "status": 0,
-                    "message": "No self-test in progress",
-                    "in_progress": False,
                 }
 
         return {}
@@ -655,11 +686,6 @@ class NVMeSelfTest:
 
         if cmd.return_code != 0:
             error_msg = cmd.errors.decode("utf-8") if cmd.errors else "Unknown error"
-            # Some devices may not support self-test log - return empty structure
-            if "Invalid" in error_msg or "not supported" in error_msg.lower() or "not found" in error_msg.lower():
-                result = _log_result(0, 0, [])
-                result["current_self_test_operation"]["string"] = "Self-test not supported"
-                return result
             raise CommandException(f"Failed to get self-test log: {error_msg}")
 
         output_str = ""
@@ -667,9 +693,7 @@ class NVMeSelfTest:
             output_str = cmd.output.decode("utf-8") if isinstance(cmd.output, bytes) else cmd.output
         data = parse_hex_dump(output_str)
         if len(data) < LOG_06H_HEADER_LEN:
-            result = _log_result(0, 0, [])
-            result["current_self_test_operation"]["string"] = "No self-test data available"
-            return result
+            raise CommandException("No readable self-test log header")
         return parse_self_test_log_bytes(data)
 
     def get_current_status(self) -> dict:
@@ -710,31 +734,18 @@ class NVMeSelfTest:
         except Exception:
             pass
 
-        # Fallback to log page
-        try:
-            results = self.get_results()
-            current_op = results.get("current_self_test_operation", {})
-            status = current_op.get("string", "Unknown")
-            value = current_op.get("value", 0)
-
-            # Current operation: 0 = none, 1 = short, 2 = extended, Eh = vendor specific
-            in_progress = value in IN_PROGRESS_OPERATIONS
-
-            return {
-                "status": status,
-                "value": value,
-                "in_progress": in_progress,
-                "entries": results.get("entries", []),
-            }
-        except CommandException:
-            pass
-
-        # Return default if both methods fail
+        # A read failure is not an idle operation. Propagate it so waiters
+        # retry without claiming completion or starting a second test.
+        results = self.get_results()
+        current_op = results.get("current_self_test_operation", {})
+        value = current_op.get("value")
+        if value != 0 and value not in IN_PROGRESS_OPERATIONS:
+            raise CommandException("Unable to determine self-test operation")
         return {
-            "status": "Unable to determine status",
-            "value": 0,
-            "in_progress": False,
-            "entries": [],
+            "status": current_op.get("string", _op_string(value)),
+            "value": value,
+            "in_progress": value in IN_PROGRESS_OPERATIONS,
+            "entries": results.get("entries", []),
         }
 
     @staticmethod

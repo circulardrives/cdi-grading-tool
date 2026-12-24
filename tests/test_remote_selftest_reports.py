@@ -390,7 +390,8 @@ def test_report_index_is_capped(tmp_path: Path) -> None:
 # --- self-tests forwarded to remote benches ---------------------------------
 
 
-def test_forwarded_selftest_start_status_jobs_abort(api_client: TestClient, bench: FakeBench) -> None:
+def test_forwarded_selftest_start_status_jobs_abort(live_api_client: TestClient, bench: FakeBench) -> None:
+    api_client = live_api_client
     machine = _register(api_client, "bench-01", bench.address)
     runtime = api_client.app.state.runtime
     # The local hardware lock is never taken for forwarded calls.
@@ -441,7 +442,8 @@ def test_forwarded_selftest_start_status_jobs_abort(api_client: TestClient, benc
     assert api_client.get(f"/api/v1/machines/{machine['id']}").json()["status"] == "reachable"
 
 
-def test_forwarded_selftest_to_no_auth_bench_sends_no_token(api_client: TestClient) -> None:
+def test_forwarded_selftest_to_no_auth_bench_sends_no_token(live_api_client: TestClient) -> None:
+    api_client = live_api_client
     no_auth = FakeBench(token=None)
     try:
         machine = _register(api_client, "lab", no_auth.address, token=None)
@@ -452,7 +454,8 @@ def test_forwarded_selftest_to_no_auth_bench_sends_no_token(api_client: TestClie
         no_auth.stop()
 
 
-def test_forwarded_selftest_errors(api_client: TestClient, bench: FakeBench) -> None:
+def test_forwarded_selftest_errors(live_api_client: TestClient, bench: FakeBench) -> None:
+    api_client = live_api_client
     down = _register(api_client, "down", f"127.0.0.1:{_closed_port()}")
     response = api_client.post("/api/v1/selftests", json={"machine_id": down["id"]})
     assert response.status_code == 502
@@ -479,7 +482,8 @@ def test_forwarded_selftest_errors(api_client: TestClient, bench: FakeBench) -> 
     assert bad_device.status_code == 400
 
 
-def test_selftest_machine_without_address_runs_locally(api_client: TestClient, bench: FakeBench) -> None:
+def test_selftest_machine_without_address_runs_locally(live_api_client: TestClient, bench: FakeBench) -> None:
+    api_client = live_api_client
     local = _register(api_client, "this-bench", "", token=None)
     status = api_client.get("/api/v1/selftests/status", params={"machine_id": local["id"]})
     assert status.status_code == 200

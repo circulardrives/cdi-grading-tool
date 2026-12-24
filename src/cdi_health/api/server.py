@@ -63,7 +63,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mock-data",
         metavar="PATH",
-        help="Default mock data directory when scan/report requests omit mock_data",
+        help="Default sample directory for scans and reports. Disables local and forwarded self-tests.",
     )
     parser.add_argument(
         "--data-dir",

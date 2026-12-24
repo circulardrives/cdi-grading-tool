@@ -401,7 +401,7 @@ class TestSelftestWait:
             {"in_progress": True},
             {"in_progress": False},
         ]
-        wait_handler.get_results.return_value = {"entries": []}
+        wait_handler.get_results.return_value = {"entries": [{**_COMPLETED_ENTRY, "type": 1}]}
         with (
             patch("cdi_health.cli.setup_logging"),
             patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
@@ -416,7 +416,7 @@ class TestSelftestWait:
     def test_five_consecutive_status_errors_mark_error_and_exit_nonzero(self, capsys) -> None:
         wait_handler = MagicMock()
         wait_handler.get_current_status.side_effect = RuntimeError("boom")
-        wait_handler.get_results.return_value = {"entries": []}
+        wait_handler.get_results.return_value = {"entries": [{**_COMPLETED_ENTRY, "type": 1}]}
         with (
             patch("cdi_health.cli.setup_logging"),
             patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
@@ -433,7 +433,7 @@ class TestSelftestWait:
     def test_wait_json_prints_single_summary(self, capsys) -> None:
         wait_handler = MagicMock()
         wait_handler.get_current_status.return_value = {"in_progress": False}
-        wait_handler.get_results.return_value = {"entries": []}
+        wait_handler.get_results.return_value = {"entries": [{**_COMPLETED_ENTRY, "type": 1}]}
         with (
             patch("cdi_health.cli.setup_logging"),
             patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
@@ -450,7 +450,7 @@ class TestSelftestWait:
     def test_wait_csv_prints_single_header(self, capsys) -> None:
         wait_handler = MagicMock()
         wait_handler.get_current_status.return_value = {"in_progress": False}
-        wait_handler.get_results.return_value = {"entries": []}
+        wait_handler.get_results.return_value = {"entries": [{**_COMPLETED_ENTRY, "type": 1}]}
         with (
             patch("cdi_health.cli.setup_logging"),
             patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="")),
