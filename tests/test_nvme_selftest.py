@@ -327,6 +327,11 @@ class TestFindNewEntry:
         after = [self._e(result=7, poh=101)] + before[:19]
         assert nst.find_new_entry(before, after)["result"] == 7
 
+    def test_truncated_log_cannot_confirm_a_new_result(self) -> None:
+        before = [self._e(poh=7), self._e(poh=6)]
+        assert nst.find_new_entry(before, before[:1]) is None
+        assert nst.find_new_entry(before, [before[0], self._e(poh=3)]) is None
+
     def test_wrong_code_rejected(self) -> None:
         assert nst.find_new_entry([], [self._e(code=2)], expected_code=1) is None
 
@@ -516,10 +521,10 @@ class TestCmdSelftestScanWait:
         ):
             cls.find_supported_devices.return_value = supported
             rc = cmd_selftest(_args(device=None))
-        assert rc == 0
+        assert rc == 1  # both the failed and unconfirmed outcomes below are non-success
         out = capsys.readouterr().out
-        # Initial and final JSON summaries are printed; the final one comes last.
-        return json.loads(out[out.rindex("\n[") + 1 :])
+        # With --wait only the final JSON summary is printed (#183).
+        return json.loads(out)
 
     def test_empty_log_after_test_is_unknown_not_pass(self, capsys: pytest.CaptureFixture[str]) -> None:
         result = self._run(_handler([[]]), capsys)[0]
@@ -530,13 +535,18 @@ class TestCmdSelftestScanWait:
 
     def test_new_failed_entry_reported_failed(self, capsys: pytest.CaptureFixture[str]) -> None:
         new = nst._make_entry(5, 1, power_on_hours=42)
-        # scan read, pre-start baseline read, then the finished test's entry
-        result = self._run(_handler([[], [], [new]]), capsys)[0]
+        # Pre-start baseline followed by the finished test entry.
+        result = self._run(_handler([[], [new]]), capsys)[0]
         assert result["test_failed"] is True
         assert result["test_passed"] is False
         assert result["last_test_date"] == "POH 42"
 
-    def test_existing_failed_entry_classified_per_spec(self, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_old_completed_entry_does_not_block_a_new_test(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """An old log entry is history, not a running test: a new test starts (#184).
+
+        The old entry (result 1, aborted by Device Self-test command) must not be
+        reported as the outcome of the new test.
+        """
         handler = _handler([[nst._make_entry(1, 1, power_on_hours=3)]])
         from cdi_health.cli import cmd_selftest
 
@@ -550,10 +560,9 @@ class TestCmdSelftestScanWait:
             cls.find_supported_devices.return_value = supported
             assert cmd_selftest(_args(device=None, wait=False)) == 0
         result = json.loads(capsys.readouterr().out)[0]
-        # Result 1 = aborted by Device Self-test command, not a failure
-        assert result["test_aborted"] is True
+        handler.execute_short.assert_called_once()
+        assert result["test_aborted"] is False
         assert result["test_failed"] is False
-        handler.execute_short.assert_not_called()
 
 
 def test_host_initiated_refresh_is_a_known_self_test_operation() -> None:
@@ -561,3 +570,66 @@ def test_host_initiated_refresh_is_a_known_self_test_operation() -> None:
     assert nst.SELF_TEST_CODE_STRINGS[nst.CODE_REFRESH] == "Host-Initiated Refresh"
     assert nst.CODE_REFRESH in nst.IN_PROGRESS_OPERATIONS
     assert nst._op_string(nst.CODE_REFRESH) == "Host-Initiated Refresh in progress"
+
+
+class TestFindNvmeDevicesFallback:
+    @staticmethod
+    def _find(paths: list[str]) -> list[str]:
+        with (
+            patch("cdi_health.classes.nvme_selftest.shutil.which", return_value="/usr/bin/nvme"),
+            patch("cdi_health.classes.nvme_selftest.Command", side_effect=RuntimeError("nvme list failed")),
+            patch("glob.glob", return_value=paths),
+            patch("os.path.exists", return_value=True),
+        ):
+            return NVMeSelfTest.find_nvme_devices()
+
+    def test_controllers_only(self) -> None:
+        paths = ["/dev/nvme0", "/dev/nvme0n1", "/dev/nvme0n1p1", "/dev/nvme1", "/dev/nvme1n1"]
+        assert self._find(paths) == ["/dev/nvme0", "/dev/nvme1"]
+
+    def test_derives_controllers_from_namespaces_deduped_and_sorted(self) -> None:
+        paths = ["/dev/nvme2n2", "/dev/nvme0n1", "/dev/nvme2n1", "/dev/nvme0n1p2"]
+        assert self._find(paths) == ["/dev/nvme0", "/dev/nvme2"]
+
+
+class TestGetStatusViaCommandJsonFallback:
+    def test_json_without_in_progress_falls_through_to_text(self) -> None:
+        selftest = _mock_selftest()
+        json_cmd = MagicMock(
+            return_code=0,
+            output=json.dumps({"current operation": 1, "current completion": 50}).encode(),
+            errors=b"",
+        )
+        text_cmd = MagicMock(return_code=0, output=b"Progress 50%\n", errors=b"")
+        with patch("cdi_health.classes.nvme_selftest.Command", side_effect=[json_cmd, text_cmd]) as cmd_cls:
+            status = selftest.get_status_via_command()
+        assert status["in_progress"] is True
+        assert status["percent"] == 50
+        assert cmd_cls.call_count == 2
+
+    def test_get_current_status_reports_running_from_text_fallback(self) -> None:
+        selftest = _mock_selftest()
+        json_cmd = MagicMock(
+            return_code=0,
+            output=json.dumps({"current operation": 1, "current completion": 50}).encode(),
+            errors=b"",
+        )
+        text_cmd = MagicMock(return_code=0, output=b"Progress 50%\n", errors=b"")
+        with patch("cdi_health.classes.nvme_selftest.Command", side_effect=[json_cmd, text_cmd]):
+            current = selftest.get_current_status()
+        assert current["in_progress"] is True
+        assert current["value"] == 1
+        assert current["percent"] == 50
+
+    def test_json_with_in_progress_is_accepted_directly(self) -> None:
+        selftest = _mock_selftest()
+        json_cmd = MagicMock(
+            return_code=0,
+            output=b'{"in_progress": true, "status": 1, "percent": 42, "message": "Self-test in progress (42%)"}',
+            errors=b"",
+        )
+        with patch("cdi_health.classes.nvme_selftest.Command", return_value=json_cmd) as cmd_cls:
+            status = selftest.get_status_via_command()
+        assert status["in_progress"] is True
+        assert status["percent"] == 42
+        assert cmd_cls.call_count == 1

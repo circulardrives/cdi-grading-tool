@@ -208,15 +208,16 @@ VITE_DEV_HOST=${DASHBOARD_HOST}
 VITE_DEV_PORT=${DASHBOARD_PORT}
 ENV
 
+API_ARGS=(--allow-non-root --api-token "$API_TOKEN" --host "$API_HOST" --port "$API_PORT")
+if [[ "$RUN_MOCK_DATA" == "1" ]]; then
+  # Only mock mode points the API at sample data; --real-data must scan real drives.
+  API_ARGS+=(--mock-data "$MOCK_DATA_PATH")
+fi
+
 echo "Starting CDI API backend..."
 (
   cd "$ROOT_DIR"
-  PYTHONPATH=src .venv/bin/python -m cdi_health.api \
-    --allow-non-root \
-    --api-token "$API_TOKEN" \
-    --mock-data "$MOCK_DATA_PATH" \
-    --host "$API_HOST" \
-    --port "$API_PORT"
+  PYTHONPATH=src .venv/bin/python -m cdi_health.api "${API_ARGS[@]}"
 ) >"$LOG_DIR/cdi-api.log" 2>&1 &
 API_PID=$!
 
@@ -271,7 +272,7 @@ echo "Services are running:"
 echo "  API:       http://${API_HOST}:${API_PORT}"
 echo "  Dashboard: http://${DASHBOARD_HOST}:${DASHBOARD_PORT}"
 if [[ "$RUN_MOCK_DATA" == "1" ]]; then
-  echo "  Data mode: mock (${MOCK_DATA_PATH}) — enable **Use mock data** on Discover in the UI"
+  echo "  Data mode: mock (${MOCK_DATA_PATH}) — live self-tests disabled"
 else
   echo "  Data mode: real device scan"
 fi

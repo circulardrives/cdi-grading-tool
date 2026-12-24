@@ -131,7 +131,9 @@ export function buildDriveRows(
       unavailable:
         entry.supported === false
           ? "This drive doesn't support self-tests"
-          : null,
+          : entry.error
+            ? "Couldn't verify self-test status"
+            : null,
     })
   }
 
@@ -276,6 +278,13 @@ export function latestResult(
   entry: SelfTestDeviceStatus | null
 ): SelfTestResultEntry | null {
   if (!entry) {
+    return null
+  }
+  if (
+    entry.error ||
+    entry.status === "result_unknown" ||
+    entry.status === "status_check_failed"
+  ) {
     return null
   }
   if (entry.latest_result) {

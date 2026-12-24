@@ -53,6 +53,7 @@ from typing import Any
 from cdi_health.classes.config import (
     GRADING_PROFILE_ABCDF,
     GRADING_PROFILE_BINARY,
+    ThresholdConfig,
     get_config,
 )
 from cdi_health.classes.nvme_selftest import classify_result
@@ -129,6 +130,9 @@ class HealthScore:
     # Active grading profile used to produce this score (#115 / #125)
     grading_profile: str = GRADING_PROFILE_ABCDF
 
+    # Score before unbanded warning deductions, including any grade cap.
+    base_score: int | None = None
+
     @property
     def revert_certified(self) -> str:
         """Alias for ``certification`` so revert schema wiring can getattr it."""
@@ -199,9 +203,9 @@ class HealthScoreCalculator:
     DEFAULT_TEMP_WARNING_DEDUCTION = 5
     DEFAULT_TEMP_CRITICAL_DEDUCTION = 15
 
-    def __init__(self):
+    def __init__(self, config: ThresholdConfig | None = None):
         """Initialize the health score calculator."""
-        self.config = get_config()
+        self.config = config if config is not None else get_config()
         self.GRADE_THRESHOLDS = self._load_grade_thresholds()
         self.SMART_FAILURE_DEDUCTION = self.config.smart_failure_deduction
         self.PER_SECTOR_DEDUCTION = self.config.per_sector_deduction
@@ -242,7 +246,7 @@ class HealthScoreCalculator:
         """
         score = 100
         deductions: list[ScoreDeduction] = []
-        protocol = device.get("transport_protocol", "").upper()
+        protocol = str(device.get("transport_protocol") or "").strip().upper()
 
         state_deductions = self._check_operational_state(device)
         deductions.extend(state_deductions)
@@ -315,6 +319,7 @@ class HealthScoreCalculator:
             certification=certification,
             certification_rationale=rationale,
             grading_profile=GRADING_PROFILE_BINARY,
+            base_score=0 if has_hard_failure or has_failed_selftest else 100,
             drive_class=self._determine_drive_class(device),
             age_cap_grade="A",
             defect_grade=grade,
@@ -329,7 +334,7 @@ class HealthScoreCalculator:
         attribute_grades: dict[str, dict] = {}
 
         # Get device protocol type and drive class (§5 age-cap table selection)
-        protocol = device.get("transport_protocol", "").upper()
+        protocol = str(device.get("transport_protocol") or "").strip().upper()
         drive_class = self._determine_drive_class(device)
 
         # ---- Stage 1: universal fail-gates (§4) ----
@@ -406,6 +411,7 @@ class HealthScoreCalculator:
             certification=certification,
             certification_rationale=rationale,
             grading_profile=GRADING_PROFILE_ABCDF,
+            base_score=0 if grade == "F" else self._band_base_score(grade),
             drive_class=drive_class,
             age_cap_grade=age_cap_grade,
             defect_grade=defect_grade,
@@ -463,12 +469,19 @@ class HealthScoreCalculator:
         if not missing:
             return []
         cap = self.config.missing_defect_data_grade_cap
+        cap_score = self._band_base_score(cap)
+        if attribute_grades is None:
+            # Binary grades come from the final score. A custom grade floor
+            # can put the representative score in a better band than the cap.
+            for minimum, grade, _ in self.GRADE_THRESHOLDS:
+                if _GRADE_RANK[grade] < _GRADE_RANK[cap]:
+                    cap_score = min(cap_score, minimum - 1)
         if attribute_grades is not None:
             attribute_grades["missing_defect_data"] = {"value": list(missing), "grade": cap}
         return [
             ScoreDeduction(
                 reason="Critical defect data not reported (" + ", ".join(missing) + ")",
-                points=100 - self._band_base_score(cap),
+                points=100 - cap_score,
                 severity="warning",
                 field="missing_defect_data",
                 value=list(missing),
@@ -646,7 +659,7 @@ class HealthScoreCalculator:
                     attribute_grade=exceeded_grade,
                 )
             ]
-        if pct_used > threshold:
+        if pct_used > threshold or (attribute_grades is not None and pct_used >= threshold and exceeded_grade == "F"):
             return [
                 ScoreDeduction(
                     reason=f"{label[0].upper()}{label[1:]} exceeds threshold",
@@ -1888,6 +1901,10 @@ class HealthScoreCalculator:
         protocol = str(device.get("transport_protocol", "")).upper()
 
         if protocol == "NVME":
+            if drive_warning is not None and drive_warning <= 0:
+                drive_warning = None
+            if drive_max is not None and drive_max <= 0:
+                drive_max = None
             if drive_warning is not None and drive_max is not None and drive_warning >= drive_max:
                 drive_warning = max(drive_max - 5, 0)
             return drive_warning, drive_max
@@ -1946,7 +1963,7 @@ class HealthScoreCalculator:
         # protocol handlers; kept critical here to preserve that behavior).
         highest = self._coerce_temp_celsius(device.get("highest_temperature"))
         spec_max = self._coerce_temp_celsius(device.get("maximum_temperature"))
-        if highest is not None and spec_max is not None and highest > spec_max:
+        if highest is not None and spec_max is not None and spec_max > 0 and highest > spec_max:
             deductions.append(
                 ScoreDeduction(
                     reason="Highest recorded temperature exceeded specified maximum",

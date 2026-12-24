@@ -177,7 +177,10 @@ def scan_single_mock(mock_file: str) -> list[dict]:
     return [device.to_dict(pop=True)]
 
 
+_NVME_CONTROLLER_RE = re.compile(r"/dev/nvme\d+")
+_NVME_NAMESPACE_RE = re.compile(r"/dev/nvme\d+n\d+")
 _NVME_NAMESPACE_SUFFIX_RE = re.compile(r"n\d+(p\d+)?")
+_NVME_PARTITION_SUFFIX_RE = re.compile(r"p\d+")
 
 
 def _filter_devices_by_path(devices: list[dict], path: str) -> list[dict]:
@@ -195,10 +198,16 @@ def _filter_devices_by_path(devices: list[dict], path: str) -> list[dict]:
             continue
         if "/nvme" not in dut:
             continue
-        # e.g. dut=/dev/nvme0 and path=/dev/nvme0n1, or the reverse. The rest
-        # must be a namespace (or partition) suffix: /dev/nvme1 is not /dev/nvme12.
-        if (path.startswith(dut) and _NVME_NAMESPACE_SUFFIX_RE.fullmatch(path[len(dut) :])) or (
-            dut.startswith(path) and _NVME_NAMESPACE_SUFFIX_RE.fullmatch(dut[len(path) :])
+        # e.g. dut=/dev/nvme0 and path=/dev/nvme0n1, or the reverse. A
+        # controller matches a namespace (or its partition) and a namespace
+        # matches its partition: /dev/nvme1 is not /dev/nvme12, and
+        # /dev/nvme1 (a controller) does not match /dev/nvme1p1.
+        if not (path.startswith(dut) or dut.startswith(path)):
+            continue
+        base, longer = (dut, path) if len(dut) < len(path) else (path, dut)
+        suffix = longer[len(base) :]
+        if (_NVME_CONTROLLER_RE.fullmatch(base) and _NVME_NAMESPACE_SUFFIX_RE.fullmatch(suffix)) or (
+            _NVME_NAMESPACE_RE.fullmatch(base) and _NVME_PARTITION_SUFFIX_RE.fullmatch(suffix)
         ):
             out.append(d)
     return out
@@ -263,12 +272,12 @@ def cmd_scan(args: Namespace) -> int:
                 ignore_scsi=args.ignore_scsi,
             )
             if args.verbose:
-                print(f"Scanned {len(devices)} devices")
+                print(f"Scanned {len(devices)} devices", file=sys.stderr)
     except Exception as e:
         print(f"Error scanning devices: {e}", file=sys.stderr)
         return 1
 
-    if not devices:
+    if not devices and args.output == "table" and not getattr(args, "device", None):
         print("No devices found.")
         return 0
 
@@ -492,9 +501,10 @@ def cmd_selftest(args: Namespace) -> int:
     from cdi_health.classes.nvme_selftest import (
         CODE_EXTENDED,
         CODE_SHORT,
+        MAX_STATUS_FAILURES,
         NVMeSelfTest,
         classify_result,
-        find_new_entry,
+        wait_for_new_entry,
     )
     from cdi_health.classes.selftest_formatter import format_selftest_summary
 
@@ -507,20 +517,6 @@ def cmd_selftest(args: Namespace) -> int:
         if outcome == "unknown":
             result["test_result_unknown"] = True
             result["test_error"] = f"Unrecognised self-test result: {entry.get('result_string', 'Unknown')}"
-
-    def _wait_for_new_entry(handler, baseline, expected_code, attempts: int = 3) -> dict | None:
-        """Poll Log Page 06h briefly for the entry of the test that just finished."""
-        for attempt in range(attempts):
-            time.sleep(1 + attempt)  # log page may lag the operation field
-            try:
-                entries = handler.get_results().get("entries", [])
-            except Exception as exc:
-                logger.debug("Could not read self-test log: %s", exc)
-                continue
-            entry = find_new_entry(baseline, entries, expected_code)
-            if entry is not None:
-                return entry
-        return None
 
     # If device specified, handle single device operations
     if args.device:
@@ -547,7 +543,7 @@ def cmd_selftest(args: Namespace) -> int:
                 print(f"  Current Operation: {status['status']}")
                 print(f"  In Progress: {status['in_progress']}")
 
-                entries = status.get("entries", [])
+                entries = status.get("entries") or selftest.get_results()["entries"]
                 if entries:
                     print(f"\nSelf-Test History ({len(entries)} entries):")
                     for i, entry in enumerate(entries[:10], 1):  # Show last 10
@@ -610,13 +606,20 @@ def cmd_selftest(args: Namespace) -> int:
                 if args.wait:
                     logger.info("Waiting for self-test to complete...")
                     logger.info("This may take a long time for extended tests")
-                    # Poll for completion
+                    failures = 0
                     while True:
-                        time.sleep(30)  # Check every 30 seconds
-                        status = selftest.get_current_status()
+                        time.sleep(30)
+                        try:
+                            status = selftest.get_current_status()
+                        except CommandException:
+                            failures += 1
+                            if failures >= MAX_STATUS_FAILURES:
+                                raise
+                            continue
+                        failures = 0
                         if not status["in_progress"]:
                             logger.info("Self-test no longer running")
-                            entry = _wait_for_new_entry(selftest, baseline, expected_code)
+                            entry = wait_for_new_entry(selftest, baseline, expected_code)
                             if entry is None:
                                 logger.error("Self-test result unknown: no new entry for this test in Log Page 06h")
                                 return 1
@@ -680,7 +683,6 @@ def cmd_selftest(args: Namespace) -> int:
         test_type = args.type
 
         # First, check all devices for existing test status/results
-        devices_with_tests = []
         devices_without_tests = []
         # Log Page 06h entries captured before any test we wait on, per device,
         # plus the Self-test Code expected for that test (None = unknown).
@@ -723,8 +725,7 @@ def cmd_selftest(args: Namespace) -> int:
                 except Exception:
                     pass
 
-            # Check for existing test status/results
-            has_existing_test = False
+            # A log entry describes a previous test, never the operation we start.
             result = {
                 "device": device_path,
                 "model": model,
@@ -741,88 +742,43 @@ def cmd_selftest(args: Namespace) -> int:
             }
 
             try:
-                # Get current status
                 status = handler.get_current_status()
-                result["test_in_progress"] = status.get("in_progress", False)
+            except Exception as exc:
+                result["test_error"] = f"Cannot determine whether a test is running: {exc}"
+                result["test_result_unknown"] = True
+                results.append(result)
+                logger.warning("Skipping %s: %s", device_path, result["test_error"])
+                continue
 
-                # Check for recent test results
-                test_results = handler.get_results()
-                entries = test_results.get("entries", [])
-                baselines[device_path] = entries
-
-                # If test is in progress, we have an existing test
-                if result["test_in_progress"]:
-                    has_existing_test = True
-                    result["test_started"] = True
-                    # get_current_status() may guess the operation type, so don't
-                    # require a specific Self-test Code for a test we didn't start.
-                    expected_codes[device_path] = None
-                    # Try to determine test type from status or entries
-                    if entries:
-                        latest = entries[0]
-                        result["test_type"] = latest.get("type_string", test_type) or test_type
-                    else:
-                        # Check status string for test type
-                        status_str = status.get("status", "")
-                        if "short" in status_str.lower():
-                            result["test_type"] = "short"
-                        elif "extended" in status_str.lower():
-                            result["test_type"] = "extended"
-                        else:
-                            result["test_type"] = test_type
-
-                elif entries:
-                    # Test has completed - get results from entries
-                    latest = entries[0]
-                    result["test_type"] = latest.get("type_string", test_type) or test_type
-                    result["test_started"] = True
-                    result["test_completed"] = True
-                    has_existing_test = True
-
-                    # Entries are decoded per spec (unused slots already dropped)
-                    _apply_entry_outcome(result, latest)
-
-                    # Log entries record power-on hours, not wall-clock time
-                    last_poh = latest.get("power_on_hours")
-                    if last_poh is not None:
-                        result["last_test_date"] = f"POH {last_poh}"
-
-            except Exception as e:
-                logger.debug("Could not check status for %s: %s", device_path, e)
-
-            # Categorize device based on whether it has existing tests
-            if has_existing_test:
-                devices_with_tests.append((dev_info, result))
+            if status["in_progress"]:
+                result["test_in_progress"] = True
+                result["test_started"] = True
+                operation = str(status.get("status", "")).lower()
+                result["test_type"] = next((t for t in ("short", "extended") if t in operation), "unknown")
+                expected_codes[device_path] = None
+                if args.wait:
+                    try:
+                        baselines[device_path] = handler.get_results()["entries"]
+                    except Exception as exc:
+                        logger.warning("Cannot read running test baseline for %s: %s", device_path, exc)
+                results.append(result)
             else:
                 devices_without_tests.append((dev_info, result))
 
-        # If we have existing tests, display those results instead of starting new ones
-        if devices_with_tests:
-            logger.info("Found %d device(s) with existing test results. Displaying results...", len(devices_with_tests))
-            # Show brief message even without verbose
-            in_progress_count = sum(1 for _, r in devices_with_tests if r.get("test_in_progress"))
-            completed_count = sum(1 for _, r in devices_with_tests if r.get("test_completed"))
-            if in_progress_count > 0:
-                logger.info("Displaying status of %d in-progress test(s)...", in_progress_count)
-            elif completed_count > 0:
-                logger.info("Displaying results from %d completed test(s)...", completed_count)
-
-            for dev_info, result in devices_with_tests:
-                results.append(result)
-
-        # Only start new tests if no existing tests found
-        if not devices_with_tests and devices_without_tests:
+        # Start new tests on every device that is not already testing
+        # (no entries, or only completed/old entries).
+        if devices_without_tests:
             logger.info("Starting new %s self-tests on %d device(s)...", test_type, len(devices_without_tests))
 
             for dev_info, result in devices_without_tests:
                 device_path = result["device"]
                 handler = dev_info["handler"]
 
-                # Refresh the log baseline immediately before starting the test
-                try:
-                    baselines[device_path] = handler.get_results().get("entries", [])
-                except Exception as e:
-                    logger.debug("Could not read self-test log baseline for %s: %s", device_path, e)
+                if args.wait:
+                    try:
+                        baselines[device_path] = handler.get_results()["entries"]
+                    except Exception as exc:
+                        logger.warning("Cannot read pre-test log for %s: %s", device_path, exc)
 
                 # Execute self-test
                 try:
@@ -842,6 +798,7 @@ def cmd_selftest(args: Namespace) -> int:
                         if "in progress" in error_msg.lower() or "0x411d" in error_msg:
                             result["test_started"] = True
                             result["test_in_progress"] = True
+                            result["test_type"] = "unknown"
                             expected_codes[device_path] = None  # some other test is running
                             logger.debug("Test already in progress on %s", device_path)
                         else:
@@ -851,10 +808,6 @@ def cmd_selftest(args: Namespace) -> int:
                     result["test_error"] = str(e)
                     logger.error("Error on %s: %s", device_path, e, exc_info=args.verbose)
 
-                results.append(result)
-        elif devices_without_tests:
-            # Add devices without tests to results (for display)
-            for dev_info, result in devices_without_tests:
                 results.append(result)
 
         # Add devices that don't support self-test to results
@@ -908,13 +861,110 @@ def cmd_selftest(args: Namespace) -> int:
                     }
                 )
 
-        # Print summary based on output format
         output_format = getattr(args, "output", "table")
+        if args.wait and output_format == "table":
+            print(format_selftest_summary(results))
+
+        wait_failed = any(r.get("supported") and r.get("test_error") for r in results)
+        # If wait requested, poll for completion
+        if args.wait:
+            logger.info("Waiting for self-tests to complete...")
+            logger.info("Short tests typically take 1-2 minutes. Extended tests may take hours.")
+            logger.info("Checking status every 30 seconds...")
+
+            start_time = time.time()
+            consecutive_failures: dict[str, int] = {}
+            stopped_devices: set[str] = set()
+
+            while any(r.get("test_started") for r in results):
+                time.sleep(30)
+                elapsed = int(time.time() - start_time)
+
+                all_complete = True
+                in_progress_count = 0
+
+                for result in results:
+                    if result.get("device") in stopped_devices:
+                        continue
+                    if result.get("test_started") and not result.get("test_completed"):
+                        try:
+                            handler = NVMeSelfTest(result["device"])
+                            status = handler.get_current_status()
+                            consecutive_failures[result["device"]] = 0
+                            if not status["in_progress"]:
+                                # Only trust an entry that was added after our baseline
+                                # snapshot; an empty or unchanged log is NOT a pass.
+                                entry = wait_for_new_entry(
+                                    handler,
+                                    baselines.get(result["device"]),
+                                    expected_codes.get(result["device"]),
+                                )
+                                result["test_completed"] = True
+                                result["test_in_progress"] = False
+                                if entry is not None:
+                                    _apply_entry_outcome(result, entry)
+                                    poh = entry.get("power_on_hours")
+                                    if poh is not None:
+                                        result["last_test_date"] = f"POH {poh}"
+                                else:
+                                    logger.warning(
+                                        "No new Log Page 06h entry for %s; self-test result unknown",
+                                        result["device"],
+                                    )
+                                    result["test_result_unknown"] = True
+                                    result["test_error"] = "Self-test finished but no new log entry was found"
+                                if not result.get("test_passed"):
+                                    wait_failed = True
+                            else:
+                                all_complete = False
+                                in_progress_count += 1
+                        except Exception as e:
+                            device_path = result.get("device")
+                            consecutive_failures[device_path] = consecutive_failures.get(device_path, 0) + 1
+                            if consecutive_failures[device_path] >= MAX_STATUS_FAILURES:
+                                logger.warning(
+                                    "Giving up waiting on %s after %d consecutive status-check failures: %s",
+                                    device_path,
+                                    consecutive_failures[device_path],
+                                    e,
+                                )
+                                result["test_in_progress"] = False
+                                result["test_result_unknown"] = True
+                                result["test_error"] = (
+                                    f"Status check failed {consecutive_failures[device_path]} consecutive times: {e}"
+                                )
+                                stopped_devices.add(device_path)
+                                wait_failed = True
+                            else:
+                                logger.debug("Error checking status: %s", e)
+                                all_complete = False
+                                in_progress_count += 1
+
+                # Show progress every check
+                if in_progress_count > 0:
+                    logger.info(
+                        "Still waiting... %d test(s) in progress (elapsed: %dm %ds)",
+                        in_progress_count,
+                        elapsed // 60,
+                        elapsed % 60,
+                    )
+
+                if all_complete:
+                    if wait_failed:
+                        logger.warning("Some self-tests did not produce a confirmed pass. See the summary for details.")
+                    else:
+                        logger.info("All self-tests completed!")
+                    break
+
+        elif any(r.get("test_started") for r in results):
+            # Not waiting - show helpful message
+            logger.info("Use 'cdi-health selftest --device <path> --status' to check one drive.")
+            logger.info("(Running 'cdi-health selftest' again starts new tests once these finish.)")
+            logger.info("Short tests typically complete in 1-2 minutes.")
 
         if output_format == "json":
             import json as json_lib
 
-            # Remove ANSI codes and format as JSON
             json_results = []
             for r in results:
                 json_result = {
@@ -954,21 +1004,19 @@ def cmd_selftest(args: Namespace) -> int:
             writer.writeheader()
 
             for r in results:
-                # Determine test status
                 if r.get("test_in_progress"):
                     test_status = "Running"
                 elif r.get("test_completed"):
                     test_status = "Complete"
-                elif r.get("test_started"):
-                    test_status = "Started"
                 elif r.get("test_error"):
                     test_status = "Error"
+                elif r.get("test_started"):
+                    test_status = "Started"
                 elif r.get("supported"):
                     test_status = "Ready"
                 else:
                     test_status = "Not Supported"
 
-                # Determine test result
                 if r.get("test_passed"):
                     test_result = "Passed"
                 elif r.get("test_failed"):
@@ -993,174 +1041,11 @@ def cmd_selftest(args: Namespace) -> int:
                     }
                 )
 
-            print(output_buffer.getvalue())
+            print(output_buffer.getvalue(), end="")
         else:
-            # Default table format
-            print(format_selftest_summary(results))
+            print("\n" + format_selftest_summary(results))
 
-        # If wait requested, poll for completion
-        if args.wait:
-            logger.info("Waiting for self-tests to complete...")
-            logger.info("Short tests typically take 1-2 minutes. Extended tests may take hours.")
-            logger.info("Checking status every 30 seconds...")
-
-            start_time = time.time()
-            check_count = 0
-
-            while True:
-                time.sleep(30)  # Check every 30 seconds
-                check_count += 1
-                elapsed = int(time.time() - start_time)
-
-                all_complete = True
-                in_progress_count = 0
-
-                for result in results:
-                    if result.get("test_started") and not result.get("test_completed"):
-                        try:
-                            handler = NVMeSelfTest(result["device"])
-                            status = handler.get_current_status()
-                            if not status.get("in_progress", False):
-                                result["test_completed"] = True
-                                result["test_in_progress"] = False
-
-                                # Only trust an entry that was added after our baseline
-                                # snapshot; an empty or unchanged log is NOT a pass.
-                                entry = _wait_for_new_entry(
-                                    handler,
-                                    baselines.get(result["device"]),
-                                    expected_codes.get(result["device"]),
-                                )
-                                if entry is not None:
-                                    _apply_entry_outcome(result, entry)
-                                    poh = entry.get("power_on_hours")
-                                    if poh is not None:
-                                        result["last_test_date"] = f"POH {poh}"
-                                else:
-                                    logger.warning(
-                                        "No new Log Page 06h entry for %s; self-test result unknown",
-                                        result["device"],
-                                    )
-                                    result["test_result_unknown"] = True
-                                    result["test_error"] = "Self-test finished but no new log entry was found"
-                            else:
-                                all_complete = False
-                                in_progress_count += 1
-                        except Exception as e:
-                            logger.debug("Error checking status: %s", e)
-                    elif result.get("test_started"):
-                        # Already completed
-                        pass
-                    else:
-                        # Not started, skip
-                        pass
-
-                # Show progress every check
-                if in_progress_count > 0:
-                    logger.info(
-                        "Still waiting... %d test(s) in progress (elapsed: %dm %ds)",
-                        in_progress_count,
-                        elapsed // 60,
-                        elapsed % 60,
-                    )
-
-                if all_complete:
-                    logger.info("All self-tests completed!")
-                    break
-
-            # Print final summary
-            # Print final summary based on output format
-            output_format = getattr(args, "output", "table")
-
-            if output_format == "json":
-                import json as json_lib
-
-                json_results = []
-                for r in results:
-                    json_result = {
-                        "device": r.get("device"),
-                        "model": r.get("model"),
-                        "serial": r.get("serial", "Unknown"),
-                        "supported": r.get("supported", False),
-                        "test_started": r.get("test_started", False),
-                        "test_completed": r.get("test_completed", False),
-                        "test_passed": r.get("test_passed", False),
-                        "test_failed": r.get("test_failed", False),
-                        "test_aborted": r.get("test_aborted", False),
-                        "test_result_unknown": r.get("test_result_unknown", False),
-                        "test_in_progress": r.get("test_in_progress", False),
-                        "test_type": r.get("test_type"),
-                        "test_error": r.get("test_error"),
-                        "last_test_date": r.get("last_test_date"),
-                    }
-                    json_results.append(json_result)
-                print("\n" + json_lib.dumps(json_results, indent=2))
-            elif output_format == "csv":
-                import csv as csv_lib
-                import io
-
-                output_buffer = io.StringIO()
-                fieldnames = [
-                    "device",
-                    "model",
-                    "serial",
-                    "supported",
-                    "test_status",
-                    "test_result",
-                    "test_type",
-                    "last_test_date",
-                ]
-                writer = csv_lib.DictWriter(output_buffer, fieldnames=fieldnames)
-                writer.writeheader()
-
-                for r in results:
-                    if r.get("test_in_progress"):
-                        test_status = "Running"
-                    elif r.get("test_completed"):
-                        test_status = "Complete"
-                    elif r.get("test_started"):
-                        test_status = "Started"
-                    elif r.get("test_error"):
-                        test_status = "Error"
-                    elif r.get("supported"):
-                        test_status = "Ready"
-                    else:
-                        test_status = "Not Supported"
-
-                    if r.get("test_passed"):
-                        test_result = "Passed"
-                    elif r.get("test_failed"):
-                        test_result = "Failed"
-                    elif r.get("test_aborted"):
-                        test_result = "Aborted"
-                    elif r.get("test_result_unknown"):
-                        test_result = "Unknown"
-                    else:
-                        test_result = "-"
-
-                    writer.writerow(
-                        {
-                            "device": r.get("device", ""),
-                            "model": r.get("model", "Unknown"),
-                            "serial": r.get("serial", "Unknown"),
-                            "supported": "Yes" if r.get("supported") else "No",
-                            "test_status": test_status,
-                            "test_result": test_result,
-                            "test_type": r.get("test_type", "-"),
-                            "last_test_date": r.get("last_test_date", "-"),
-                        }
-                    )
-
-                print("\n" + output_buffer.getvalue())
-            else:
-                print("\n" + format_selftest_summary(results))
-        else:
-            # Not waiting - show helpful message
-            logger.info("Self-tests started. Use 'cdi-health selftest --wait' to wait for completion,")
-            logger.info("or run 'cdi-health selftest' again to check status.")
-            logger.info("Short tests typically complete in 1-2 minutes.")
-
-        return 0
+        return 1 if wait_failed else 0
 
     except Exception as e:
         logger.error("Error: %s", e, exc_info=args.verbose)
@@ -1402,7 +1287,10 @@ Examples:
         help="Run device self-tests",
         description="Execute and manage device self-tests (NVMe only). By default, finds all NVMe devices that support self-test and runs short tests.",
     )
-    add_common_arguments(selftest_parser)  # Add verbose, no-color, etc.
+    # Only offer options supported by this live hardware command. In
+    # particular --mock-data/--mock-file/--ignore-nvme must fail at parse time.
+    selftest_parser.add_argument("-v", "--verbose", action="store_true", help="Show detailed information")
+    selftest_parser.add_argument("--no-color", action="store_true", help="Disable colored output")
     selftest_parser.add_argument(
         "--device",
         metavar="PATH",

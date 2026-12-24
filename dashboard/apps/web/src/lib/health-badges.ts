@@ -133,3 +133,18 @@ export function formatCertification(device: DeviceRecord): string {
 export function warningFlags(device: DeviceRecord): string[] {
   return (device.warning_flags ?? []).filter(Boolean)
 }
+
+/** Older multi-profile scans can carry disagreeing legacy CDI fields. */
+export function hasConflictingGrades(device: DeviceRecord): boolean {
+  if (isUngradedDevice(device)) return false
+  const grade = device.final_grade ?? device.health_grade
+  return Boolean(
+    (grade && device.cdi_grade && grade !== device.cdi_grade) ||
+    (device.cdi_certified != null &&
+      device.is_certified != null &&
+      device.cdi_certified !== device.is_certified) ||
+    (device.cdi_eligible != null &&
+      device.revert_eligible != null &&
+      device.cdi_eligible !== device.revert_eligible)
+  )
+}

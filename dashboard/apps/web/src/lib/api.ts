@@ -1,3 +1,4 @@
+import { requireLiveMode } from "@/lib/mock-mode"
 import { appConfig } from "@/lib/config"
 import type {
   DiscoverRequest,
@@ -202,6 +203,7 @@ function benchQuery(
 export function startSelfTest(
   body: SelfTestStartRequest
 ): Promise<JobResponse> {
+  requireLiveMode()
   return request<JobResponse>("/api/v1/selftests", {
     method: "POST",
     body: JSON.stringify(body),
@@ -212,6 +214,7 @@ export function getSelfTestStatus(
   device?: string,
   machineId?: string | null
 ): Promise<SelfTestStatusResponse> {
+  requireLiveMode()
   return request<SelfTestStatusResponse>(
     `/api/v1/selftests/status${benchQuery(machineId, { device })}`
   )
@@ -221,6 +224,7 @@ export function abortSelfTest(
   device: string,
   machineId?: string | null
 ): Promise<{ device: string; aborted: boolean; machine_id?: string | null }> {
+  requireLiveMode()
   return request<{
     device: string
     aborted: boolean

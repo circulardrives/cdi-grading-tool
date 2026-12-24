@@ -357,7 +357,8 @@ def test_api_rejects_path_traversal_in_scan(api_client: TestClient) -> None:
     assert response.status_code == 422
 
 
-def test_api_selftest_job_lifecycle(api_client: TestClient) -> None:
+def test_api_selftest_job_lifecycle(live_api_client: TestClient) -> None:
+    api_client = live_api_client
     status = api_client.get("/api/v1/selftests/status")
     assert status.status_code == 200
     assert "devices" in status.json()
@@ -388,7 +389,8 @@ def test_api_selftest_job_lifecycle(api_client: TestClient) -> None:
     assert any(job["job_id"] == job_id for job in jobs.json())
 
 
-def test_api_selftest_status_includes_result_details(api_client: TestClient) -> None:
+def test_api_selftest_status_includes_result_details(live_api_client: TestClient) -> None:
+    api_client = live_api_client
     response = api_client.get("/api/v1/selftests/status")
     assert response.status_code == 200
     body = response.json()
@@ -459,7 +461,8 @@ def test_api_machines_crud(api_client: TestClient) -> None:
     assert missing.status_code == 404
 
 
-def test_api_machines_and_jobs_pagination(api_client: TestClient) -> None:
+def test_api_machines_and_jobs_pagination(live_api_client: TestClient) -> None:
+    api_client = live_api_client
     for index in range(3):
         created = api_client.post(
             "/api/v1/machines",
@@ -856,3 +859,17 @@ def test_job_store_eviction() -> None:
     # max_jobs=2 should keep the newest terminal jobs
     listed = store.list()
     assert len(listed) <= 2
+
+
+@pytest.mark.parametrize("target", [None, "remote"])
+def test_mock_api_does_not_touch_local_or_forwarded_selftests(api_client, target, monkeypatch):
+    from cdi_health.api import services
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Mock server attempted device discovery")
+
+    monkeypatch.setattr(services, "_supported_nvme_targets", forbidden)
+    params = {"machine_id": target} if target else {}
+    assert api_client.post("/api/v1/selftests", json=params).status_code == 403
+    assert api_client.post("/api/v1/selftests/abort", json={**params, "device": "/dev/nvme0"}).status_code == 403
+    assert api_client.get("/api/v1/selftests/status", params=params).status_code == 403

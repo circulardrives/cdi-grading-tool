@@ -68,14 +68,40 @@ def anonymize_wwn(wwn_data: dict | None, index: int) -> dict | None:
     return wwn_data
 
 
+def _serials_in(data: Any) -> set[str]:
+    """Collect independent identifiers before overwriting any structured fields."""
+    serials: set[str] = set()
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key.lower().replace("_", "") in ("serialnumber", "sn") and isinstance(value, str):
+                serials.add(value.strip())
+            else:
+                serials.update(_serials_in(value))
+    elif isinstance(data, list):
+        for value in data:
+            serials.update(_serials_in(value))
+    elif isinstance(data, str):
+        match = re.match(r"^\s*Serial Number\s*:\s*(.+)$", data, re.IGNORECASE)
+        if match:
+            serials.add(match.group(1).strip())
+    return serials - {"", "Not Reported"}
+
+
 def anonymize_json(data: dict[str, Any], index: int, original_serial: str | None = None) -> dict[str, Any]:
     """Anonymize sensitive data in smartctl JSON."""
     data = json.loads(json.dumps(data))
-
-    if original_serial is None:
-        original_serial = str(data.get("serial_number", ""))
+    if not original_serial or original_serial == "Not Reported":
+        original_serial = str(data.get("serial_number", "") or "")
+        if original_serial == "Not Reported":
+            original_serial = ""
 
     anonymized_serial = anonymize_serial(original_serial, index) if original_serial else f"MOCK{index:06d}"
+
+    serials = _serials_in(data)
+    if original_serial:
+        serials.add(original_serial)
+    for serial in sorted(serials, key=len, reverse=True):
+        data = deep_replace_str(data, serial, anonymize_serial(serial, index))
 
     if "serial_number" in data:
         data["serial_number"] = anonymized_serial
@@ -84,24 +110,11 @@ def anonymize_json(data: dict[str, Any], index: int, original_serial: str | None
         if "serial_number" in data["device"]:
             data["device"]["serial_number"] = anonymized_serial
 
-    if "smartctl" in data and isinstance(data["smartctl"], dict):
-        if "output" in data["smartctl"] and isinstance(data["smartctl"]["output"], list):
-            for i, line in enumerate(data["smartctl"]["output"]):
-                if original_serial and original_serial in line:
-                    data["smartctl"]["output"][i] = line.replace(original_serial, anonymized_serial)
-
     if "wwn" in data:
         if isinstance(data["wwn"], dict):
             data["wwn"] = anonymize_wwn(data["wwn"], index)
         elif isinstance(data["wwn"], str) and data["wwn"] != "Not Reported":
             data["wwn"] = f"0x{5000000000000000 + index:016x}"
-
-    if "smart_attributes" in data and isinstance(data["smart_attributes"], list):
-        for attr in data["smart_attributes"]:
-            if "raw" in attr and isinstance(attr["raw"], dict):
-                raw_str = attr["raw"].get("string", "")
-                if original_serial and original_serial in raw_str:
-                    attr["raw"]["string"] = raw_str.replace(original_serial, anonymized_serial)
 
     return data
 
@@ -130,13 +143,14 @@ def deep_replace_str(obj: Any, old: str, new: str) -> Any:
 def _filter_nvme_list_for_device(list_data: dict[str, Any], dut: str) -> dict[str, Any]:
     """Keep only ``Devices`` entries for this controller or namespace (privacy + size)."""
     ctrl = nvme_controller_from_dut(dut)
+    namespace_pattern = re.escape(ctrl) + r"n\d+(p\d+)?$"
     devices = list_data.get("Devices") or []
     kept: list[Any] = []
     for d in devices:
         if not isinstance(d, dict):
             continue
         path = str(d.get("DevicePath", ""))
-        if path == dut or path.startswith(ctrl):
+        if path == dut or path == ctrl or re.match(namespace_pattern, path):
             kept.append(d)
     out = {k: v for k, v in list_data.items() if k != "Devices"}
     out["Devices"] = kept
@@ -322,7 +336,8 @@ def export_mock_snapshots_to_dir(
             model = str(device_info.get("model_number", "Unknown"))
             serial = str(device_info.get("serial_number", "Unknown"))
 
-            prog(f"Processing {device_path} ({protocol.upper()}): {model} - {serial}")
+            label = model if anonymize else f"{model} - {serial}"
+            prog(f"Processing {device_path} ({protocol.upper()}): {label}")
 
             smartctl_data = get_smartctl_json(device_path)
             if not smartctl_data:
@@ -330,7 +345,9 @@ def export_mock_snapshots_to_dir(
                 skipped += 1
                 continue
 
-            original_serial = str(device_info.get("serial_number", ""))
+            original_serial = str(device_info.get("serial_number") or "").strip()
+            if not original_serial or original_serial == "Not Reported":
+                original_serial = ""
             payload = json.loads(json.dumps(smartctl_data))
 
             if protocol == "nvme":
@@ -343,9 +360,6 @@ def export_mock_snapshots_to_dir(
 
             if anonymize:
                 payload = anonymize_json(payload, index, original_serial)
-                if "nvme_cli" in payload and original_serial:
-                    anon_s = anonymize_serial(original_serial, index)
-                    payload["nvme_cli"] = deep_replace_str(payload["nvme_cli"], original_serial, anon_s)
 
             # NVMeProtocol reads top-level ``ocp_smart_log``; mirror from nvme-cli bundle for mock replay
             nv = payload.get("nvme_cli")

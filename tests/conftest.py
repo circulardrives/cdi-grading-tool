@@ -125,3 +125,13 @@ def sample_scsi_device(mock_data_dir: Path) -> dict[str, Any]:
 
     with device_file.open() as f:
         return json.load(f)
+
+
+@pytest.fixture
+def live_api_client(api_client, monkeypatch: pytest.MonkeyPatch):
+    """Exercise live routes without ever discovering or starting tests on host drives."""
+    from cdi_health.api import services
+
+    monkeypatch.delenv(services.DEFAULT_MOCK_DATA_ENV, raising=False)
+    monkeypatch.setattr(services, "_supported_nvme_targets", lambda device=None: [])
+    return api_client

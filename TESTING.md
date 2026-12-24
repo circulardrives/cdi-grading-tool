@@ -73,15 +73,22 @@ cdi-health selftest --device /dev/nvme0 --wait
 
 ### Verify Results
 
-After running a test, run the command again to see results:
+On a dedicated bench, start one short test and wait for its result. Then read its history.
 
 ```bash
-# First run - starts tests
-cdi-health selftest
-
-# Second run - shows results from previous tests
-cdi-health selftest
+cdi-health selftest --device /dev/nvme0 --type short --wait
+cdi-health selftest --device /dev/nvme0 --status
 ```
+
+A bare `selftest` starts a new test on each supported idle controller, even if it has a completed result. Use `--device … --status` to inspect one drive without starting a test. Use `--device … --abort` only to stop an active test.
+
+### Patch release checks
+
+- On a dedicated Linux bench, run a short test followed by an extended test. Check the test type, the new log entry and the final exit code. A stale short pass must never qualify as an extended pass.
+- With an active test and an idle controller, confirm the active test continues and only the idle one starts. Check that batch JSON contains one array and CSV has one header.
+- Use simulated read errors in the automated tests. Five consecutive failed status checks should report an error and leave the completed count unchanged.
+- Check that Demo mode blocks live self-test controls. A server configured with sample data must return 403 before forwarding a start, status or abort request.
+- Compare the final grade and certification with the legacy CDI fields under both profiles. Generate a saved report and verify the drive serial and scan time.
 
 ## Testing Output Formats
 

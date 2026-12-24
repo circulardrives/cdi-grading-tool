@@ -33,7 +33,7 @@ from typing import Any
 
 from cdi_health.classes.colors import Colors, Symbols
 from cdi_health.classes.explain import attach_explanation
-from cdi_health.classes.revert import csv_cell, flag_duplicate_serials, is_ungraded, revert_fields
+from cdi_health.classes.revert import csv_cell, flag_duplicate_serials, revert_fields, score_bucket
 from cdi_health.classes.scoring import HealthScoreCalculator, ScoreDeduction
 
 
@@ -173,22 +173,15 @@ class TableFormatter(BaseFormatter):
         """Format header banner with summary."""
         width = sum(c[2] for c in self.COLUMNS) + len(self.COLUMNS) * 3 + 1
 
-        def _bucket(d: dict) -> str:
-            if is_ungraded(d) or d.get("grading_status") == "UNGRADED" or d.get("health_score") is None:
-                return "ungraded"
-            score = d["health_score"]
-            if score >= 75:
-                return "healthy"
-            if score >= 40:
-                return "warning"
-            return "failed"
-
-        healthy = sum(1 for d in devices if _bucket(d) == "healthy")
-        warning = sum(1 for d in devices if _bucket(d) == "warning")
-        failed = sum(1 for d in devices if _bucket(d) in ("failed", "ungraded"))
+        healthy = sum(1 for d in devices if score_bucket(d) == "healthy")
+        warning = sum(1 for d in devices if score_bucket(d) == "warning")
+        failed = sum(1 for d in devices if score_bucket(d) == "failed")
+        ungraded = sum(1 for d in devices if score_bucket(d) == "ungraded")
 
         title = "CDI Health Scanner"
         summary = f"Scanned: {len(devices)} devices | Healthy: {healthy} | Warning: {warning} | Failed: {failed}"
+        if ungraded:
+            summary += f" | Ungraded: {ungraded}"
 
         lines = [
             Symbols.BOX_TL + Symbols.BOX_H * (width - 2) + Symbols.BOX_TR,
@@ -522,9 +515,7 @@ class CSVFormatter(BaseFormatter):
         self.calculator = HealthScoreCalculator()
 
     def format(self, devices: list[dict]) -> str:
-        """Format devices as CSV."""
-        if not devices:
-            return ""
+        """Format devices as CSV, retaining the header for empty scans."""
 
         if self.include_scores:
             devices = self._enrich_devices(devices)

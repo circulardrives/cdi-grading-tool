@@ -31,8 +31,9 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cdi_health.classes.config import ThresholdConfig
 from cdi_health.classes.explain import attach_explanation
-from cdi_health.classes.revert import csv_safe, flag_duplicate_serials, is_ungraded, revert_fields
+from cdi_health.classes.revert import csv_safe, flag_duplicate_serials, is_ungraded, revert_fields, score_bucket
 from cdi_health.classes.scoring import HealthScoreCalculator
 
 
@@ -97,7 +98,7 @@ def format_scan_time(value) -> str:
 class ReportGenerator:
     """Generate detailed HTML/PDF health reports."""
 
-    def __init__(self, preserve_grades: bool = False):
+    def __init__(self, preserve_grades: bool = False, *, config: ThresholdConfig | None = None):
         """Initialize the report generator.
 
         :param preserve_grades: Render devices that already carry a recorded grade
@@ -105,7 +106,7 @@ class ReportGenerator:
             as-is instead of re-scoring them with the current thresholds. Raw
             devices are still scored. The ``cdi-health report`` CLI leaves this off.
         """
-        self.calculator = HealthScoreCalculator()
+        self.calculator = HealthScoreCalculator(config)
         self.preserve_grades = preserve_grades
         # Set per report: "Host" / "Scanned at" columns for multi-host (saved scan) reports.
         self.show_host_columns = False
@@ -202,20 +203,31 @@ class ReportGenerator:
         """Add health scores, Revert §13/§15 fields, and grading rationale.
 
         With ``preserve_grades`` devices that already carry a recorded grade are
-        passed through unchanged (only ``report_category`` is filled in if missing).
+        kept as scored. Fill missing categories and flag conflicting legacy fields.
         """
         enriched = []
         rescored = []
         for device in devices:
             if self.preserve_grades and self._has_recorded_grade(device):
                 d = dict(device)
+                # Surface inconsistent pre-0.14.1 snapshots without changing the stored decision.
+                grade = d.get("final_grade") or d.get("health_grade")
+                if grade in ("A", "B", "C", "D", "F") and any(
+                    d.get(legacy) is not None and current is not None and d[legacy] != current
+                    for legacy, current in (
+                        ("cdi_grade", grade),
+                        ("cdi_certified", d.get("is_certified")),
+                        ("cdi_eligible", d.get("revert_eligible")),
+                    )
+                ):
+                    d["warning_flags"] = [*(d.get("warning_flags") or []), "CONFLICTING_RECORDED_GRADES"]
                 if not d.get("report_category"):
                     d["report_category"] = self._device_report_category(d)
                 enriched.append(d)
                 continue
             score = self.calculator.calculate(device)
             d = attach_explanation(device, score)
-            d.update(revert_fields(d, score))
+            d.update(revert_fields(d, score, endurance_limit=self.calculator.config.maximum_ssd_percentage_used))
             d["report_category"] = self._device_report_category(d)
             enriched.append(d)
             rescored.append(d)
@@ -223,23 +235,7 @@ class ReportGenerator:
         flag_duplicate_serials(rescored)
         return enriched
 
-    @staticmethod
-    def _score_bucket(device: dict) -> str:
-        """Classify a drive for the summary strip; UNGRADED never counts as graded."""
-        if is_ungraded(device) or device.get("grading_status") == "UNGRADED":
-            return "ungraded"
-        score = device.get("health_score")
-        if score is None:
-            return "ungraded"
-        try:
-            value = int(score)
-        except (TypeError, ValueError):
-            return "ungraded"
-        if value >= 75:
-            return "healthy"
-        if value >= 40:
-            return "warning"
-        return "failed"
+    _score_bucket = staticmethod(score_bucket)
 
     @staticmethod
     def _device_report_category(device: dict) -> str:
@@ -276,7 +272,8 @@ class ReportGenerator:
 
         healthy = sum(1 for d in devices if self._score_bucket(d) == "healthy")
         warning = sum(1 for d in devices if self._score_bucket(d) == "warning")
-        failed = sum(1 for d in devices if self._score_bucket(d) in ("failed", "ungraded"))
+        failed = sum(1 for d in devices if self._score_bucket(d) == "failed")
+        ungraded = sum(1 for d in devices if self._score_bucket(d) == "ungraded")
 
         by_cat: dict[str, list[dict]] = {label: [] for label, _ in _REPORT_TABS}
         by_cat["Other"] = []
@@ -344,7 +341,7 @@ class ReportGenerator:
             </div>
         </header>
 
-{self._render_summary_strip(len(devices), healthy, warning, failed)}
+{self._render_summary_strip(len(devices), healthy, warning, failed, ungraded)}
 
 {panels_html}
 
@@ -402,13 +399,15 @@ class ReportGenerator:
             f"</div>"
         )
 
-    def _render_summary_strip(self, total: int, healthy: int, warning: int, failed: int) -> str:
+    def _render_summary_strip(self, total: int, healthy: int, warning: int, failed: int, ungraded: int = 0) -> str:
         cards = [
             self._summary_card("Total devices", total),
             self._summary_card("Healthy", healthy, "s-ok"),
             self._summary_card("Warning", warning, "s-warn"),
             self._summary_card("At risk", failed, "s-bad"),
         ]
+        if ungraded:
+            cards.append(self._summary_card("Ungraded", ungraded))
         return f"""        <section class="summary-strip" aria-label="Fleet summary">
             {"".join(cards)}
         </section>"""

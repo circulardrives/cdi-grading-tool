@@ -91,3 +91,63 @@ class TestLogger:
         )
         formatted = formatter.format(record)
         assert "test message" in formatted
+
+
+class TestColoredFormatterRecordImmutability:
+    """Regression tests: formatting must not mutate the shared LogRecord."""
+
+    @patch("sys.stderr")
+    def test_format_restores_levelname_after_coloring(self, mock_stderr: MagicMock) -> None:
+        """Colored output is produced without leaking ANSI codes into the record."""
+        mock_stderr.isatty.return_value = True
+        formatter = ColoredFormatter(fmt="%(levelname)s %(message)s")
+        record = logging.LogRecord(
+            name="test",
+            level=logging.INFO,
+            pathname="test.py",
+            lineno=1,
+            msg="test message",
+            args=(),
+            exc_info=None,
+        )
+        formatted = formatter.format(record)
+        assert "\033[32mINFO\033[0m" in formatted
+        assert record.levelname == "INFO"
+
+    @patch("sys.stderr")
+    def test_second_formatter_does_not_see_ansi_codes(self, mock_stderr: MagicMock) -> None:
+        """A plain handler formatting the same record after a colored one stays clean."""
+        mock_stderr.isatty.return_value = True
+        colored_formatter = ColoredFormatter(fmt="%(levelname)s %(message)s")
+        plain_formatter = logging.Formatter(fmt="%(levelname)s %(message)s")
+        record = logging.LogRecord(
+            name="test",
+            level=logging.WARNING,
+            pathname="test.py",
+            lineno=1,
+            msg="test message",
+            args=(),
+            exc_info=None,
+        )
+        assert "\033[33mWARNING\033[0m" in colored_formatter.format(record)
+        assert plain_formatter.format(record) == "WARNING test message"
+        assert record.levelname == "WARNING"
+
+    @patch("sys.stderr")
+    def test_format_restores_levelname_when_super_format_raises(self, mock_stderr: MagicMock) -> None:
+        """The original levelname is restored even if formatting raises."""
+        mock_stderr.isatty.return_value = True
+        formatter = ColoredFormatter(fmt="%(levelname)s %(message)s")
+        record = logging.LogRecord(
+            name="test",
+            level=logging.ERROR,
+            pathname="test.py",
+            lineno=1,
+            msg="test message",
+            args=(),
+            exc_info=None,
+        )
+        with patch.object(logging.Formatter, "format", side_effect=RuntimeError("boom")):
+            with pytest.raises(RuntimeError):
+                formatter.format(record)
+        assert record.levelname == "ERROR"

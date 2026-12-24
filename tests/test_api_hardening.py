@@ -82,17 +82,17 @@ def test_request_config_does_not_mutate_global_thresholds(api_client: TestClient
     assert {d["grading_profile"] for d in default.json()["devices"]} == {"abcdf"}
 
 
-def test_scoped_thresholds_restores_previous_instance_on_error() -> None:
-    from cdi_health.api.services import scoped_thresholds
+def test_request_policy_never_replaces_global_config() -> None:
+    from cdi_health.api.services import report_generator_for
     from cdi_health.classes.config import ThresholdConfig
 
     previous = ThresholdConfig.get_instance()
     replacement = ThresholdConfig()
-    with pytest.raises(RuntimeError):
-        with scoped_thresholds(replacement):
-            assert ThresholdConfig._instance is replacement
-            raise RuntimeError("boom")
-    assert ThresholdConfig._instance is previous
+    replacement.set_grading_profile("binary")
+    reporter = report_generator_for(replacement)
+    assert reporter.calculator.config is replacement
+    assert ThresholdConfig.get_instance() is previous
+    assert previous.grading_profile == "abcdf"
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +100,8 @@ def test_scoped_thresholds_restores_previous_instance_on_error() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_hardware_busy_returns_409_for_device_operations(api_client: TestClient) -> None:
+def test_hardware_busy_returns_409_for_device_operations(live_api_client: TestClient) -> None:
+    api_client = live_api_client
     runtime = _runtime(api_client)
     assert runtime.hardware_lock.acquire(blocking=False)
     try:
@@ -128,7 +129,8 @@ def test_hardware_lock_released_after_failed_scan(api_client: TestClient) -> Non
     assert not _runtime(api_client).hardware_lock.locked()
 
 
-def test_selftest_job_releases_hardware_lock(api_client: TestClient) -> None:
+def test_selftest_job_releases_hardware_lock(live_api_client: TestClient) -> None:
+    api_client = live_api_client
     started = api_client.post("/api/v1/selftests", json={"test_type": "short"})
     assert started.status_code == 200
     job_id = started.json()["job_id"]
@@ -182,7 +184,8 @@ def test_selftest_start_releases_lock_before_wait_polling(monkeypatch: pytest.Mo
     assert events == ["start", "released", "poll"]
 
 
-def test_selftest_saturation_does_not_take_hardware_lock(api_client: TestClient) -> None:
+def test_selftest_saturation_does_not_take_hardware_lock(live_api_client: TestClient) -> None:
+    api_client = live_api_client
     from cdi_health.api.app import SELFTEST_MAX_WORKERS
 
     runtime = _runtime(api_client)

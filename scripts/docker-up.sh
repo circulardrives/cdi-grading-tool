@@ -153,6 +153,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -n "$BENCH_IP" ]]; then
+  # Checked before anything is stopped: the value goes into sed and the nginx config.
+  if [[ ! "$BENCH_IP" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+    echo "error: --bench must be an IPv4 address or hostname (got: $BENCH_IP)" >&2
+    exit 2
+  fi
   PROFILE=remote
 fi
 

@@ -148,7 +148,7 @@ function HistorySummary({ entries }: { entries: DriveHistoryEntry[] }) {
 
 // ---------------------------------------------------------------------------
 
-/** "Scan report" for the newest saved scan of the drive's bench. */
+/** "Scan report" for the newest saved scan containing this drive. */
 export function ReportButton({ row }: { row: DriveRow }) {
   const history = useDriveHistory(row.benchId, row.serial, row.device.dut, true)
   const report = useSavedScanReport()

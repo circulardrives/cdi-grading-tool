@@ -770,3 +770,33 @@ class TestScsiIdentityKeys:
 
         assert device["vendor"] == "Not Reported"
         assert device["firmware_revision"] == "Not Reported"
+
+
+# --- tests/test_devices.py ---
+from cdi_health.classes.devices import Device
+
+
+def test_determine_brand_by_model_number_case_insensitive():
+    assert Device.determine_brand_by_model_number("Samsung SSD 870 EVO 500GB") == "SAMSUNG"
+    assert Device.determine_brand_by_model_number("Micron_5300_MTFD") == "MICRON"
+    assert Device.determine_brand_by_model_number("Crucial CT500MX500SSD1") == "CRUCIAL"
+    assert Device.determine_brand_by_model_number("samsung 990 pro") == "SAMSUNG"
+    assert Device.determine_brand_by_model_number("SAMSUNG 990 PRO") == "SAMSUNG"
+    assert Device.determine_brand_by_model_number("UnknownDrive XYZ123") is None
+    assert Device.determine_brand_by_model_number(None) is None
+
+
+def test_determine_brand_by_model_number_starts_with_case_insensitive():
+    assert Device.determine_brand_by_model_number_starts_with("mz-v7e500bw") == "Samsung"
+    assert Device.determine_brand_by_model_number_starts_with("MZ7KD1T9") == "Samsung"
+    assert Device.determine_brand_by_model_number_starts_with("st500lm021") == "Seagate"
+    assert Device.determine_brand_by_model_number_starts_with("ST500LM021") == "Seagate"
+    assert Device.determine_brand_by_model_number_starts_with("hus728t8") == "HGST"
+    assert Device.determine_brand_by_model_number_starts_with("ssdsdn2") == "Intel"
+    assert Device.determine_brand_by_model_number_starts_with("thnsf810") == "Toshiba"
+    assert Device.determine_brand_by_model_number_starts_with("wdc-wd10ezex") == "Western Digital"
+    assert Device.determine_brand_by_model_number_starts_with("mb123456") == "HPE"
+    assert Device.determine_brand_by_model_number_starts_with("mk123456") == "HPE"
+    assert Device.determine_brand_by_model_number_starts_with("mb12") is None
+    assert Device.determine_brand_by_model_number_starts_with("") is None
+    assert Device.determine_brand_by_model_number_starts_with(None) is None

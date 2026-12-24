@@ -19,6 +19,7 @@ import {
   warningFlagText,
   type Tone,
 } from "@/components/ui-cdi"
+import { hasConflictingGrades } from "@/lib/health-badges"
 import { formatPoweredOn, poweredOnSpan } from "@/lib/drive-names"
 import {
   deductionsOf,
@@ -449,6 +450,12 @@ export function SummaryTab({ row }: { row: DriveRow }) {
   return (
     <div className="grid gap-6 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       <div className="flex min-w-0 flex-col gap-6">
+        {hasConflictingGrades(row.device) ? (
+          <Note tone="warn">
+            This saved scan has conflicting grading fields. Scan the drive again
+            before deciding whether to reuse it.
+          </Note>
+        ) : null}
         <WhySection row={row} />
         <DeductionsSection row={row} />
         <AttributeGradesSection row={row} />

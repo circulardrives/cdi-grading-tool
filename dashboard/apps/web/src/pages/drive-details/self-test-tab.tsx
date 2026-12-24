@@ -44,6 +44,7 @@ const NVME_RESULTS: Record<number, Result> = {
 const NVME_TYPES: Record<number, string> = {
   1: "Short",
   2: "Extended",
+  3: "Host-Initiated Refresh",
   14: "Vendor specific",
 }
 
@@ -59,7 +60,10 @@ function nvmeRows(device: DeviceRecord): TestRow[] {
       if (code === 15) {
         return null
       }
-      const typeCode = numberOf(item.self_test_code) ?? toNumber(item.test_type)
+      const typeCode =
+        numberOf(item.self_test_code) ??
+        toNumber(item.type) ??
+        toNumber(item.test_type)
       const lba = numberOf(item.lba)
       const segment = toNumber(item.segment)
       const where = [

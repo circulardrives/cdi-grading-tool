@@ -362,10 +362,10 @@ class SelfTestFormatter:
             return Colors.yellow("⏳ Running")
         if result.get("test_completed", False):
             return Colors.green("✓ Complete")
-        if result.get("test_started", False):
-            return Colors.cyan("▶ Started")
         if result.get("test_error"):
             return Colors.red("✗ Error")
+        if result.get("test_started", False):
+            return Colors.cyan("▶ Started")
         if result.get("supported", False):
             return "○ Ready"
         return "-"
