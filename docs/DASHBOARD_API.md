@@ -74,11 +74,12 @@ Each device object includes:
 | `current_completion` | Current completion percentage from the log header |
 | `last_test_date` | Timestamp when available |
 
-`POST /api/v1/selftests` creates an async job. With `wait: false` (default),
-the job completes after tests are **started**; poll `GET /api/v1/selftests/status`
-or `GET /api/v1/jobs/{job_id}` until `in_progress` is false, then read
-`latest_result` for pass/fail details. For a remote host pass the same
-`machine_id` on every call (start, status, jobs, abort).
+An API configured with `--mock-data` or `CDI_HEALTH_API_MOCK_DATA` returns HTTP 403 for local and forwarded self-test start, status and abort requests. A single scan request that specifies a sample file does not change the server mode.
+
+`POST /api/v1/selftests` creates an async job. With `wait: false` (default), the job ends after the start command. The status endpoint shows current activity and historical entries. The most recent entry may belong to an earlier test.
+
+For an outcome tied to a specific start, set `wait: true` and poll the job. Read each device's outcome flags. Only a new log entry matching the requested test type confirms a result. An idle controller without a confirmed new entry has `status: "result_unknown"` and no pass. Five consecutive status read errors produce `status: "status_check_failed"` and `completed: false`. For a remote host, supply the same `machine_id` on every call.
+
 - `GET /api/v1/jobs` — list jobs (`limit`/`offset`, optional `machine_id`; completed jobs expire via TTL/max-size eviction)
 - `GET /api/v1/jobs/{job_id}` — optional `machine_id` (required to poll a job that runs on a remote host)
 - `POST /api/v1/reports` — generate a report (see [Reports](#reports)); writes only under `{data_dir}/reports/` (basename or in-dir path)

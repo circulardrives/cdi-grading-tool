@@ -272,7 +272,7 @@ echo "Services are running:"
 echo "  API:       http://${API_HOST}:${API_PORT}"
 echo "  Dashboard: http://${DASHBOARD_HOST}:${DASHBOARD_PORT}"
 if [[ "$RUN_MOCK_DATA" == "1" ]]; then
-  echo "  Data mode: mock (${MOCK_DATA_PATH}) — enable **Use mock data** on Discover in the UI"
+  echo "  Data mode: mock (${MOCK_DATA_PATH}) — live self-tests disabled"
 else
   echo "  Data mode: real device scan"
 fi

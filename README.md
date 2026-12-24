@@ -22,7 +22,7 @@ Supports **ATA/SATA**, **NVMe**, and **SCSI/SAS** on Linux with `smartctl`, `nvm
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Drive classes** | Rules and reports are organized by **SATA HDD**, **SAS HDD**, **SATA SSD**, **SAS SSD**, and **NVMe SSD**                                                                                                                                                                     |
 | **Health spec**   | Main repository spec: [docs/CDI_HEALTH_SPEC.md](docs/CDI_HEALTH_SPEC.md), including hard fail-gates, thresholds, telemetry-only fields, and openSeaChest workflow guidance                                                                                                    |
-| **HDD grading**   | Configurable curve for SATA reallocated / pending sectors and SAS grown defects: concern threshold, failure at **10** sectors/defects, and critical results hard-fail to **F / score 0**                                                                                      |
+| **HDD grading** | The default `abcdf` profile grades SATA and SAS defects in bands. The `binary` profile uses the configurable HDD deduction curve and failure thresholds. |
 | **NVMe**          | Health from log **02h**; critical warning, media/data-integrity errors, failed self-tests, percentage used, and spare threshold feed scoring. Optional **OCP** log **C0h** is extended telemetry                                                                              |
 | **Reports**       | **HTML** (tabbed by drive class, serial-keyed rows) and **PDF**; **CSV** (`report --format csv`) with the same advanced columns for Excel/sorting; NVMe **Advanced** view splits **health log 02h** into numeric columns plus optional full JSON and **OCP on NVMe tab only** |
 | **CLI**           | `scan`, `report`, `selftest` (NVMe); YAML thresholds, mock data for CI                                                                                                                                                                                               |
@@ -80,7 +80,7 @@ cd cdi-grading-tool
 ./scripts/docker-up.sh
 ```
 
-Open http://127.0.0.1:3000 — enable **Use mock data** on Discover for fixtures.
+Open http://127.0.0.1:3000 — turn on **Settings → Demo mode → Show sample drives** for fixtures.
 
 ```shell
 ./scripts/docker-up.sh --bench 192.168.0.74   # proxy UI to a remote grading bench
@@ -277,6 +277,8 @@ sudo cdi-health selftest --device /dev/nvme0 --status
 sudo cdi-health selftest --wait
 ```
 
+**Self-tests use live drives.** Running `selftest` again starts tests on idle controllers, including drives with completed tests. Use `selftest --device /dev/nvme0 --status` to inspect history. A failed, aborted or unconfirmed test makes `--wait` exit 1. Mock flags and protocol filters are rejected. Dashboard Demo mode disables live self-test controls, and a server configured with mock data blocks self-test requests.
+
 ---
 
 ## Local API (optional)
@@ -329,7 +331,7 @@ bun install
 bun run dev
 ```
 
-Start `cdi-health-api` separately (or use the mock launcher above). Live scans are the default; enable **Use mock data** on the Discover page for fixture demos.
+Start `cdi-health-api` separately (or use the mock launcher above). Live scans are the default; turn on **Show sample drives** in Settings for demos.
 
 **Remote grading host** (laptop UI → bench API):
 

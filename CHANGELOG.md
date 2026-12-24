@@ -7,15 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - Release candidate
+
+This patch fixes inconsistent grading records, makes self-test results verifiable and improves privacy for shared mock exports.
+
 ### Upgrade notes
+- **Check older binary scans before disposition.** A saved scan can have conflicting legacy CDI and final grading fields. Reports and drive details now flag this. Rescan affected drives before reusing them. Historical files remain unchanged.
+- **Mock mode disables self-tests.** The CLI rejects mock flags and protocol filters on `selftest` (exit 2). An API started with `--mock-data` or `CDI_HEALTH_API_MOCK_DATA` returns HTTP 403 for local and forwarded self-test operations. Dashboard Demo mode also disables live controls. Already running tests continue.
+- **Check scripts that consume exit codes.** Batch `selftest --wait` now exits 1 on a failed, aborted or unconfirmed test, or when a test cannot be started. Inspect each device in the final summary.
 - **`cdi-health selftest` starts tests on drives that already have self-test history.** Before, any drive with any old log entry stopped new tests on every drive. Only a test that is still running is left alone now. To look at results without starting a test, use `selftest --device <path> --status`.
 - **`selftest --wait` exits 1** when it gives up on a drive after 5 consecutive failed status checks.
 
 ### Security
-- **`export-mock` and other drives' serials (#188):** exporting `/dev/nvme1` kept the `nvme list` entries for `/dev/nvme10`, `/dev/nvme11`, … with their serial numbers in clear text.
-- **`export-mock` and unreadable drives (#189):** when the scan recorded the serial as "Not Reported", the real serial read at export time stayed in the smartctl output text and `nvme_cli.id_ctrl.sn`.
+- **`export mock`** also redacts serials found only in an NVMe list, nested fields or labeled smartctl text. Progress output omits the original serial. Check exports created by older versions before sharing.
+- **`export mock` and other drives' serials (#188):** exporting `/dev/nvme1` kept the `nvme list` entries for `/dev/nvme10`, `/dev/nvme11`, … with their serial numbers in clear text.
+- **`export mock` and unreadable drives (#189):** when the scan recorded the serial as "Not Reported", the real serial read at export time stayed in the smartctl output text and `nvme_cli.id_ctrl.sn`.
 
 ### Fixed
+- API grading uses one request policy for final grades, certification, eligibility and endurance warnings. Custom score bands respect the missing-data cap. Summary counts follow the recorded grade and applied deductions respect grade floors.
+- API wait jobs require a new log entry of the expected type. Status read errors no longer count as completion. The CLI shows history even when the quick status probe succeeds and reports the type of the new test.
+- Empty scans produce valid machine-readable output. Verbose scan diagnostics go to stderr.
+- The drive panel selects the newest matching saved scan in the history window. A drive with an ambiguous serial requires a matching slot.
 - **`selftest --wait` (#182)** treated a failed status check as "complete": it printed "All self-tests completed!" and exited 0 while a test was still running.
 - **`selftest --wait -o json|csv` (#183)** printed the summary twice, so stdout was not valid JSON.
 - **`selftest` (#184)** never started new tests once any drive had a self-test log entry.
@@ -183,7 +195,8 @@ See git history and [v0.9.0 release notes](https://github.com/circulardrives/cdi
 ### Added
 - Initial beta release (pre-dashboard CLI line).
 
-[Unreleased]: https://github.com/circulardrives/cdi-grading-tool/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/circulardrives/cdi-grading-tool/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/circulardrives/cdi-grading-tool/releases/tag/v0.14.1
 [0.14.0]: https://github.com/circulardrives/cdi-grading-tool/releases/tag/v0.14.0
 [0.13.1]: https://github.com/circulardrives/cdi-grading-tool/releases/tag/v0.13.1
 [0.13.0]: https://github.com/circulardrives/cdi-grading-tool/releases/tag/v0.13.0
