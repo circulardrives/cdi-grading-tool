@@ -579,8 +579,12 @@ class TestHealthScoreCalculator:
         assert result.grade == "A"
         assert not any(d.field == "current_temperature" for d in result.deductions)
 
-    def test_nvme_cctt_forces_grade_f(self) -> None:
-        calculator = HealthScoreCalculator()
+    def test_nvme_cctt_explicit_zero_limit_preserves_grade_f(self) -> None:
+        from cdi_health.classes.config import ThresholdConfig
+
+        config = ThresholdConfig()
+        config.load_from_dict({"nvme": {"cctt_critical_minutes": 0}})
+        calculator = HealthScoreCalculator(config)
         device = {
             "transport_protocol": "NVME",
             "smart_status": "PASSED",

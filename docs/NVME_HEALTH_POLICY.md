@@ -20,11 +20,13 @@ Configurable knobs live in `src/cdi_health/config/thresholds.yaml` under `nvme` 
 | `percentage_used` 80–99 | No | −5 at 80%, −10 at 90%; score only, never the letter |
 | `percentage_used` ≥ 100 | `binary` only (> 100) | `abcdf`: graded **C**, **D** if any other warning; flag `ENDURANCE_EXCEEDED` (`endurance_exceeded_grade`, set F to restore the fail-gate) |
 | Failed NVMe self-test (06h result 5–7) | Profile | `binary`: any failure is F. `abcdf`: 1 old → C, 1 recent / 2+ old → D, 2+ recent → F. Results 1–4, 8, 9 are aborts, not failures |
-| `critical_comp_time` (CCTT) > 0 | Yes | Lifetime minutes at/above CCTEMP |
+| `critical_comp_time` (CCTT) > 0 | Configurable | 1–59 minutes → B, 60–599 → C, 600+ → D |
 | `current_temperature` ≥ CCTEMP | Yes | Manufacturer critical composite threshold |
 | `current_temperature` ≥ WCTEMP (below CCTEMP) | No (warning) | Manufacturer warning band |
 | `warning_temp_time` (WCTT) > 0 | No (warning) | Lifetime minutes in warning band |
 | Fixed YAML 55/60 °C | **Not used for NVMe** when grading current temp | HDD-oriented fallback for ATA/SCSI only |
+
+The lifetime CCTT counter has no timestamp. The default `nvme.cctt_bands` mapping gives the first minute for B, C and D. The `abcdf` profile uses the resulting attribute grade in the usual worst-attribute and multi-factor rules. The `binary` profile deducts at least 10, 20 and 30 points respectively, increasing the deduction enough to enforce the grade cap. A non-negative `nvme.cctt_critical_minutes` explicitly fails a drive above that limit. Set it to 0 to preserve the previous policy. A null limit disables the override. Current thermal faults still fail immediately.
 
 Critical Warning bit 1 is set while a temperature is at or above its over-temperature threshold, or at or below its under-temperature threshold. The default over-temperature threshold for the composite temperature is **WCTEMP**, not CCTEMP, and the host can change it (Temperature Threshold feature). The bit is current state only and does not mean CCTEMP was reached.
 

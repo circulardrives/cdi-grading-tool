@@ -64,8 +64,27 @@ def format_capacity(capacity: Any, *, missing: str = "-") -> str:
     return f"{value:.2f} {units[unit_idx]}"
 
 
+def grade_for_output(device: dict, calculator: HealthScoreCalculator, *, table: bool = False) -> dict:
+    """Compute a fresh decision once and keep every output field on the same profile."""
+    score = calculator.calculate(device)
+    row = attach_explanation(device, score)
+    row.update(revert_fields(row, score, endurance_limit=calculator.config.maximum_ssd_percentage_used))
+    if table:
+        row["health_deductions"] = score.deductions
+    return row
+
+
 class BaseFormatter(ABC):
     """Base class for output formatters."""
+
+    calculator: HealthScoreCalculator
+
+    def _enrich_devices(self, devices: list[dict]) -> list[dict]:
+        enriched = [
+            grade_for_output(device, self.calculator, table=isinstance(self, TableFormatter)) for device in devices
+        ]
+        flag_duplicate_serials(enriched)
+        return enriched
 
     @abstractmethod
     def format(self, devices: list[dict]) -> str:
@@ -152,22 +171,6 @@ class TableFormatter(BaseFormatter):
         lines.append(self._format_legend())
 
         return "\n".join(lines)
-
-    def _enrich_devices(self, devices: list[dict]) -> list[dict]:
-        """Add health scores and Revert Standard §13/§15 fields."""
-        enriched = []
-        for device in devices:
-            d = device.copy()
-            score = self.calculator.calculate(device)
-            d["health_score"] = score.score
-            d["health_grade"] = score.grade
-            d["health_status"] = score.status
-            d["health_deductions"] = score.deductions
-            d["is_certified"] = score.is_certified
-            d.update(revert_fields(d, score))
-            enriched.append(d)
-        flag_duplicate_serials(enriched)
-        return enriched
 
     def _format_banner(self, devices: list[dict]) -> list[str]:
         """Format header banner with summary."""
@@ -331,6 +334,18 @@ class TableFormatter(BaseFormatter):
         alerts = []
         for device in devices:
             device_id = device.get("dut", "unknown")
+            for advisory in device.get("firmware_advisories") or []:
+                alerts.append(
+                    (
+                        device_id,
+                        ScoreDeduction(
+                            reason=f"Firmware advisory ({advisory['severity']}): {advisory['url']}",
+                            points=0,
+                            severity="warning",
+                            field="firmware_revision",
+                        ),
+                    )
+                )
             deductions = device.get("health_deductions", [])
             for d in deductions:
                 if d.severity in ("warning", "critical"):
@@ -456,17 +471,6 @@ class JSONFormatter(BaseFormatter):
 
         return json.dumps(devices, indent=self.indent, default=str)
 
-    def _enrich_devices(self, devices: list[dict]) -> list[dict]:
-        """Add health scores, explainability, and Revert Standard §13/§15 fields."""
-        enriched = []
-        for device in devices:
-            score = self.calculator.calculate(device)
-            d = attach_explanation(device, score)
-            d.update(revert_fields(d, score))
-            enriched.append(d)
-        flag_duplicate_serials(enriched)
-        return enriched
-
 
 class CSVFormatter(BaseFormatter):
     """CSV output for spreadsheets."""
@@ -501,6 +505,15 @@ class CSVFormatter(BaseFormatter):
         "revert_certified",
         "recommended_use",
         "drive_class",
+        "drive_class_reason",
+        "transport",
+        "recording_type",
+        "sed_locking_enabled",
+        "sed_locked",
+        "security_locked",
+        "sanitize_status",
+        "erase_verified",
+        "firmware_advisories",
         "scan_timestamp",
         "revert_standard_version",
     ]
@@ -540,21 +553,6 @@ class CSVFormatter(BaseFormatter):
             return format_capacity(value, missing="")
         return csv_cell(value)
 
-    def _enrich_devices(self, devices: list[dict]) -> list[dict]:
-        """Add health scores and Revert Standard §13/§15 fields."""
-        enriched = []
-        for device in devices:
-            d = device.copy()
-            score = self.calculator.calculate(device)
-            d["health_score"] = score.score
-            d["health_grade"] = score.grade
-            d["health_status"] = score.status
-            d["is_certified"] = score.is_certified
-            d.update(revert_fields(d, score))
-            enriched.append(d)
-        flag_duplicate_serials(enriched)
-        return enriched
-
 
 class YAMLFormatter(BaseFormatter):
     """YAML output for config tools."""
@@ -579,17 +577,6 @@ class YAMLFormatter(BaseFormatter):
             return yaml.dump(devices, default_flow_style=False, sort_keys=False)
         except ImportError:
             return "Error: PyYAML not installed. Install with: pip install pyyaml"
-
-    def _enrich_devices(self, devices: list[dict]) -> list[dict]:
-        """Add health scores, explainability, and Revert Standard §13/§15 fields."""
-        enriched = []
-        for device in devices:
-            score = self.calculator.calculate(device)
-            d = attach_explanation(device, score)
-            d.update(revert_fields(d, score))
-            enriched.append(d)
-        flag_duplicate_serials(enriched)
-        return enriched
 
 
 def get_formatter(format_type: str, **kwargs) -> BaseFormatter:

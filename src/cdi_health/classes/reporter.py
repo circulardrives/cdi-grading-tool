@@ -32,13 +32,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cdi_health.classes.config import ThresholdConfig
-from cdi_health.classes.explain import attach_explanation
-from cdi_health.classes.revert import csv_safe, flag_duplicate_serials, is_ungraded, revert_fields, score_bucket
+from cdi_health.classes.formatter import grade_for_output
+from cdi_health.classes.revert import csv_safe, flag_duplicate_serials, is_ungraded, score_bucket
 from cdi_health.classes.scoring import HealthScoreCalculator
 
 
 def _read_asset(name: str) -> str:
-    """Load packaged brand asset (palette CSS, logo SVG)."""
+    """Load packaged assets for a self-contained report."""
     try:
         from importlib import resources
 
@@ -132,12 +132,16 @@ class ReportGenerator:
         blank when a column does not apply to that device category.
         """
         enriched = self._prepare_devices(devices)
-        headers = self._advanced_csv_headers(enriched)
+        by_category: dict[str, list[dict]] = {}
+        for device in enriched:
+            by_category.setdefault(device["report_category"], []).append(device)
+        columns = {key: self._advanced_column_specs(key, group) for key, group in by_category.items()}
+        json_columns = {key: self._nvme_csv_json_column_fns(key, group) for key, group in by_category.items()}
+        headers = self._advanced_csv_headers(columns, json_columns)
         rows: list[dict[str, str]] = []
         for d in enriched:
             cat = d.get("report_category", "Other")
-            cat_devices = [x for x in enriched if x.get("report_category") == cat]
-            specs = self._advanced_column_specs(cat, cat_devices)
+            specs = columns[cat]
             row = {h: "" for h in headers}
             row["Report category"] = str(cat)
             for spec in specs:
@@ -156,7 +160,7 @@ class ReportGenerator:
                 if text.casefold() in {"", "-", "—", "n/a", "na", "none", "not applicable", "not reported"}:
                     text = "—"
                 row[h] = text
-            for h, fn in ReportGenerator._nvme_csv_json_column_fns(cat, cat_devices):
+            for h, fn in json_columns[cat]:
                 if h in row:
                     try:
                         row[h] = str(fn(d))
@@ -225,9 +229,7 @@ class ReportGenerator:
                     d["report_category"] = self._device_report_category(d)
                 enriched.append(d)
                 continue
-            score = self.calculator.calculate(device)
-            d = attach_explanation(device, score)
-            d.update(revert_fields(d, score, endurance_limit=self.calculator.config.maximum_ssd_percentage_used))
+            d = grade_for_output(device, self.calculator)
             d["report_category"] = self._device_report_category(d)
             enriched.append(d)
             rescored.append(d)
@@ -383,9 +385,8 @@ class ReportGenerator:
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CDI Health Report — {html.escape(timestamp)}</title>
     <style>
-        @import url("https://fonts.googleapis.com/css2?family=Source+Sans+3:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap");
         {palette_css}
-        {self._get_report_layout_css()}
+        {_read_asset("report.css")}
     </style>
 </head>"""
 
@@ -414,97 +415,8 @@ class ReportGenerator:
 
     @staticmethod
     def _render_report_script(default_tab_slug: str) -> str:
-        return f"""    <script>
-    (function() {{
-      function setView(mode) {{
-        if (mode !== "simple" && mode !== "advanced") mode = "simple";
-        document.body.setAttribute("data-view", mode);
-        document.querySelectorAll(".mode-btn").forEach(function(b) {{
-          b.classList.toggle("active", b.getAttribute("data-view") === mode);
-        }});
-        try {{ localStorage.setItem("cdi-report-view", mode); }} catch (e) {{}}
-      }}
-
-      document.querySelectorAll(".mode-btn").forEach(function(btn) {{
-        btn.addEventListener("click", function() {{
-          setView(btn.getAttribute("data-view"));
-        }});
-      }});
-
-      try {{
-        var savedView = localStorage.getItem("cdi-report-view");
-        if (savedView === "simple" || savedView === "advanced") setView(savedView);
-      }} catch (e) {{}}
-
-      var tabs = document.querySelectorAll(".nav-tabs .tab-btn");
-      var panels = document.querySelectorAll(".tab-panel");
-
-      function show(slug) {{
-        tabs.forEach(function(t) {{
-          t.classList.toggle("active", t.getAttribute("data-tab") === slug);
-        }});
-        panels.forEach(function(p) {{
-          p.classList.toggle("active", p.getAttribute("data-panel") === slug);
-        }});
-        try {{ localStorage.setItem("cdi-report-tab", slug); }} catch (e) {{}}
-      }}
-
-      tabs.forEach(function(btn) {{
-        btn.addEventListener("click", function(e) {{
-          e.preventDefault();
-          show(btn.getAttribute("data-tab"));
-        }});
-      }});
-
-      var initial = "{default_tab_slug}";
-      try {{
-        var savedTab = localStorage.getItem("cdi-report-tab");
-        if (savedTab) initial = savedTab;
-      }} catch (e) {{}}
-
-      if (!document.querySelector('.tab-panel[data-panel="' + initial + '"]')) {{
-        initial = "{default_tab_slug}";
-      }}
-
-      show(initial);
-
-      (function cdiJsonModal() {{
-        var modal = document.getElementById("cdi-json-modal");
-        if (!modal) return;
-        var pre = modal.querySelector(".cdi-json-modal__pre");
-        var titleEl = modal.querySelector(".cdi-json-modal__title");
-        function openModal(jsonId, title) {{
-          var el = document.getElementById(jsonId);
-          if (!el) return;
-          try {{
-            var data = JSON.parse(el.textContent);
-            pre.textContent = JSON.stringify(data, null, 2);
-          }} catch (err) {{
-            pre.textContent = el.textContent;
-          }}
-          titleEl.textContent = title || "Log";
-          modal.hidden = false;
-          document.body.style.overflow = "hidden";
-        }}
-        function closeModal() {{
-          modal.hidden = true;
-          document.body.style.overflow = "";
-        }}
-        document.addEventListener("click", function(e) {{
-          var btn = e.target.closest(".btn-json-log");
-          if (btn) {{
-            e.preventDefault();
-            openModal(btn.getAttribute("data-json-id"), btn.getAttribute("data-title"));
-            return;
-          }}
-          if (e.target.getAttribute("data-cdi-json-close")) closeModal();
-        }});
-        document.addEventListener("keydown", function(e) {{
-          if (e.key === "Escape" && !modal.hidden) closeModal();
-        }});
-      }})();
-    }})();
-    </script>"""
+        script = _read_asset("report.js")
+        return f'<script data-default-tab="{html.escape(default_tab_slug)}">{script}</script>'
 
     def _sidebar_link(self, label: str, slug: str, count: int, active: bool = False) -> str:
         badge = f'<span class="tab-count">{count}</span>'
@@ -679,6 +591,12 @@ class ReportGenerator:
                 '<div class="evidence-rationale"><h4>Warning flags</h4>'
                 f"<p>{html.escape(' | '.join(str(f) for f in flags))}</p></div>"
             )
+        for label, getter in self._hardware_columns():
+            value = getter(device)
+            if value is not None and value not in ("unknown", ""):
+                extra_bits.append(
+                    f'<div class="evidence-rationale"><h4>{label}</h4><p>{html.escape(str(value))}</p></div>'
+                )
         extra_html = "".join(extra_bits)
         host_sub = ""
         if self.show_host_columns and device.get("machine_name"):
@@ -1183,6 +1101,26 @@ class ReportGenerator:
     def _devices_any_ata_ssd(devices: list[dict]) -> bool:
         return any(d.get("transport_protocol") == "ATA" and d.get("media_type") == "SSD" for d in devices)
 
+    @staticmethod
+    def _hardware_columns() -> list[tuple]:
+        def advisories(device: dict) -> str:
+            return " | ".join(
+                f"{item.get('severity')} {item.get('url')}"
+                for item in device.get("firmware_advisories") or []
+                if isinstance(item, dict)
+            )
+
+        return [
+            ("Drive class evidence", lambda d: d.get("drive_class_reason")),
+            ("Passthrough", lambda d: d.get("transport")),
+            ("Recording type", lambda d: d.get("recording_type")),
+            ("SED locking enabled", lambda d: d.get("sed_locking_enabled")),
+            ("SED locked", lambda d: d.get("sed_locked")),
+            ("Sanitize status", lambda d: d.get("sanitize_status")),
+            ("Global data erased (controller)", lambda d: d.get("erase_verified")),
+            ("Firmware advisories", advisories),
+        ]
+
     def _grading_tail_specs(self) -> list[tuple[str, object]]:
         def _join_list(key: str):
             def _fn(d: dict):
@@ -1208,6 +1146,7 @@ class ReportGenerator:
             ("Revert certified", lambda d: d.get("revert_certified", "—")),
             ("Recommended use", lambda d: d.get("recommended_use", "—")),
             ("Drive class", lambda d: d.get("drive_class", "—")),
+            *self._hardware_columns(),
             ("Scan timestamp", lambda d: d.get("scan_timestamp", "—")),
             ("Revert standard version", lambda d: d.get("revert_standard_version", "—")),
             ("CDI certified", lambda d: "Yes" if d.get("is_certified") else "No"),
@@ -1295,32 +1234,15 @@ class ReportGenerator:
 
         return base + tail
 
-    def _advanced_csv_headers(self, enriched: list[dict]) -> list[str]:
-        """Stable union of advanced column headers for CSV export."""
-        seen_cat: set[str] = set()
-        present: list[str] = []
-        for d in enriched:
-            c = d.get("report_category", "Other")
-            if c not in seen_cat:
-                seen_cat.add(c)
-                present.append(c)
+    @staticmethod
+    def _advanced_csv_headers(columns: dict, json_columns: dict) -> list[str]:
+        """Generate headers from the same per-category specs used for each row."""
         order = [label for label, _ in _REPORT_TABS] + ["Other"]
-        categories = [c for c in order if c in seen_cat] + [c for c in present if c not in order]
-
-        headers: list[str] = ["Report category"]
-        seen_h = set(headers)
-        for cat in categories:
-            cat_devices = [d for d in enriched if d.get("report_category") == cat]
-            for spec in self._advanced_column_specs(cat, cat_devices):
-                h = spec[0]
-                if h not in seen_h:
-                    seen_h.add(h)
-                    headers.append(h)
-            for h in ReportGenerator._nvme_csv_json_column_names(cat, cat_devices):
-                if h not in seen_h:
-                    seen_h.add(h)
-                    headers.append(h)
-        return headers
+        headers = {"Report category": None}
+        for cat in [c for c in order if c in columns] + [c for c in columns if c not in order]:
+            for spec in (*columns[cat], *json_columns[cat]):
+                headers[spec[0]] = None
+        return list(headers)
 
     def _category_panel(self, title: str, slug: str, devices: list[dict], active: bool = False) -> str:
         active_class = self._active_class(active)
@@ -1562,513 +1484,3 @@ class ReportGenerator:
         if value >= 10:
             return f"{value:.1f} {units[unit_idx]}"
         return f"{value:.2f} {units[unit_idx]}"
-
-    def _get_report_layout_css(self) -> str:
-        """Layout/components — shadcn-aligned, tokens from cdi_brand_palette.css."""
-        return """
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-          font-family: var(--font);
-          background: var(--background);
-          color: var(--foreground);
-          display: flex;
-          min-height: 100vh;
-          line-height: 1.5;
-          -webkit-font-smoothing: antialiased;
-        }
-        .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-        .main { flex: 1; padding: 1.75rem 2rem 3rem; max-width: 72rem; min-width: 0; }
-
-        /* Sidebar (shadcn Sidebar-like) */
-        .sidebar {
-          width: var(--sidebar-w);
-          flex-shrink: 0;
-          background: var(--sidebar);
-          color: var(--sidebar-foreground);
-          border-right: 1px solid var(--sidebar-border);
-          display: flex;
-          flex-direction: column;
-          position: sticky;
-          top: 0;
-          align-self: flex-start;
-          min-height: 100vh;
-        }
-        .brand {
-          padding: 1rem 1rem 0.875rem;
-          border-bottom: 1px solid var(--sidebar-border);
-          display: flex;
-          flex-direction: column;
-          gap: 0.75rem;
-        }
-        .brand-logo { width: 100%; max-width: 11rem; }
-        .brand-logo-svg { display: block; width: 100%; height: auto; }
-        .brand-text strong { display: block; font-size: 0.9375rem; font-weight: 600; color: var(--foreground); }
-        .brand-text span { font-size: 0.75rem; color: var(--muted-foreground); font-weight: 500; }
-        .nav-tabs {
-          display: flex;
-          flex-direction: column;
-          padding: 0.5rem;
-          gap: 0.125rem;
-          flex: 1;
-        }
-        .nav-tabs .tab-btn {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 0.75rem;
-          padding: 0.5rem 0.75rem;
-          border-radius: calc(var(--radius) - 2px);
-          text-decoration: none;
-          color: var(--sidebar-foreground);
-          font-size: 0.875rem;
-          font-weight: 500;
-          border: none;
-          background: transparent;
-          transition: background .15s, color .15s;
-        }
-        .nav-tabs .tab-btn:hover { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); }
-        .nav-tabs .tab-btn.active {
-          background: var(--sidebar-accent);
-          color: var(--sidebar-primary);
-          font-weight: 600;
-        }
-        .tab-title { flex: 1; min-width: 0; }
-        .tab-count {
-          font-family: var(--mono);
-          font-size: 0.6875rem;
-          background: var(--muted);
-          color: var(--muted-foreground);
-          padding: 0.125rem 0.5rem;
-          border-radius: 999px;
-          white-space: nowrap;
-        }
-        .nav-tabs .tab-btn.active .tab-count {
-          background: var(--primary);
-          color: var(--primary-foreground);
-        }
-        .sidebar-foot {
-          padding: 0.75rem 1rem;
-          font-size: 0.6875rem;
-          color: var(--muted-foreground);
-          border-top: 1px solid var(--sidebar-border);
-        }
-
-        /* Hero + view toggle */
-        .hero { margin-bottom: 1.5rem; }
-        .hero h1 {
-          font-size: 1.5rem;
-          font-weight: 600;
-          letter-spacing: -0.025em;
-          color: var(--foreground);
-        }
-        .hero-sub { color: var(--muted-foreground); margin-top: 0.25rem; font-size: 0.9375rem; }
-        .hero-time {
-          font-size: 0.8125rem;
-          color: var(--muted-foreground);
-          margin-top: 0.5rem;
-          font-family: var(--mono);
-        }
-        .hero-top {
-          display: flex;
-          flex-wrap: wrap;
-          align-items: flex-start;
-          justify-content: space-between;
-          gap: 1rem;
-        }
-        .view-mode-bar {
-          display: inline-flex;
-          align-items: center;
-          gap: 0.25rem;
-          padding: 0.25rem;
-          background: var(--muted);
-          border-radius: var(--radius);
-        }
-        .view-mode-label {
-          font-size: 0.6875rem;
-          font-weight: 500;
-          color: var(--muted-foreground);
-          padding: 0 0.5rem;
-        }
-        .mode-btn {
-          padding: 0.375rem 0.75rem;
-          border-radius: calc(var(--radius) - 2px);
-          border: none;
-          background: transparent;
-          color: var(--muted-foreground);
-          font-family: var(--font);
-          font-size: 0.8125rem;
-          font-weight: 500;
-          cursor: pointer;
-        }
-        .mode-btn:hover { color: var(--foreground); }
-        .mode-btn.active {
-          background: var(--card);
-          color: var(--foreground);
-          box-shadow: 0 1px 2px rgba(0,0,0,.06);
-        }
-        body[data-view="simple"] .advanced-only { display: none !important; }
-        body[data-view="advanced"] .simple-only { display: none !important; }
-
-        /* Summary cards */
-        .summary-strip {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
-          gap: 0.75rem;
-          margin-bottom: 1.75rem;
-        }
-        .s-card {
-          background: var(--card);
-          color: var(--card-foreground);
-          border: 1px solid var(--border);
-          border-radius: var(--radius);
-          padding: 1rem 1.125rem;
-        }
-        .s-label {
-          font-size: 0.75rem;
-          font-weight: 500;
-          color: var(--muted-foreground);
-        }
-        .s-val {
-          display: block;
-          font-size: 1.5rem;
-          font-weight: 600;
-          font-family: var(--mono);
-          margin-top: 0.25rem;
-          letter-spacing: -0.02em;
-        }
-        .s-ok .s-val { color: var(--primary); }
-        .s-warn .s-val { color: var(--warn); }
-        .s-bad .s-val { color: var(--destructive); }
-
-        .tab-panel { display: none; }
-        .tab-panel.active { display: block; }
-        .cat-head {
-          font-size: 1.125rem;
-          font-weight: 600;
-          color: var(--foreground);
-          margin-bottom: 0.25rem;
-        }
-        .cat-meta { font-size: 0.8125rem; color: var(--muted-foreground); margin-bottom: 1rem; }
-        .empty-cat {
-          padding: 2rem;
-          background: var(--card);
-          border: 1px dashed var(--border);
-          border-radius: var(--radius);
-          color: var(--muted-foreground);
-          text-align: center;
-          font-size: 0.875rem;
-        }
-
-        /* Badges (shadcn Badge-like) */
-        .badge {
-          display: inline-flex;
-          align-items: center;
-          border-radius: 999px;
-          padding: 0.125rem 0.625rem;
-          font-size: 0.75rem;
-          font-weight: 500;
-          line-height: 1.25rem;
-          border: 1px solid transparent;
-          white-space: nowrap;
-        }
-        .badge--ok { background: var(--primary-soft); color: var(--cdi-foliage-green); }
-        .badge--warn { background: var(--warn-soft); color: #a16207; }
-        .badge--bad { background: var(--danger-soft); color: var(--destructive); }
-        .badge--muted { background: var(--muted); color: var(--muted-foreground); }
-
-        /* Evidence cards (simple view) */
-        .evidence-grid {
-          display: flex;
-          flex-direction: column;
-          gap: 1rem;
-          margin-bottom: 1.5rem;
-        }
-        .evidence-card {
-          background: var(--card);
-          border: 1px solid var(--border);
-          border-radius: var(--radius);
-          padding: 1.25rem;
-        }
-        .evidence-card__head {
-          display: flex;
-          flex-wrap: wrap;
-          align-items: flex-start;
-          justify-content: space-between;
-          gap: 0.75rem;
-          margin-bottom: 1rem;
-        }
-        .evidence-card__title {
-          font-size: 1rem;
-          font-weight: 600;
-          font-family: var(--mono);
-          letter-spacing: -0.01em;
-        }
-        .evidence-card__sub {
-          font-size: 0.8125rem;
-          color: var(--muted-foreground);
-          margin-top: 0.125rem;
-        }
-        .evidence-card__badges { display: flex; flex-wrap: wrap; gap: 0.375rem; }
-        .evidence-metrics {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
-          gap: 0.75rem;
-          margin-bottom: 1rem;
-          padding: 0.875rem;
-          background: var(--muted);
-          border-radius: calc(var(--radius) - 2px);
-        }
-        .evidence-metrics dt {
-          font-size: 0.6875rem;
-          font-weight: 500;
-          color: var(--muted-foreground);
-        }
-        .evidence-metrics dd { font-size: 0.875rem; font-weight: 500; margin-top: 0.125rem; }
-        .evidence-rationale, .evidence-deductions { margin-top: 1rem; }
-        .evidence-rationale h4, .evidence-deductions h4 {
-          font-size: 0.75rem;
-          font-weight: 600;
-          color: var(--muted-foreground);
-          margin-bottom: 0.375rem;
-        }
-        .evidence-rationale p { font-size: 0.875rem; line-height: 1.55; }
-        .evidence-empty { font-size: 0.8125rem; color: var(--muted-foreground); }
-        .deduction-list { list-style: none; display: flex; flex-direction: column; gap: 0.5rem; }
-        .deduction {
-          display: flex;
-          gap: 0.625rem;
-          align-items: flex-start;
-          padding: 0.625rem 0.75rem;
-          border-radius: calc(var(--radius) - 2px);
-          border: 1px solid var(--border);
-          background: var(--background);
-          font-size: 0.8125rem;
-        }
-        .deduction-sev {
-          flex-shrink: 0;
-          font-size: 0.6875rem;
-          font-weight: 600;
-          text-transform: uppercase;
-          letter-spacing: 0.04em;
-          padding: 0.125rem 0.375rem;
-          border-radius: 0.25rem;
-        }
-        .deduction--critical .deduction-sev { background: var(--danger-soft); color: var(--destructive); }
-        .deduction--warning .deduction-sev { background: var(--warn-soft); color: #a16207; }
-        .deduction--info .deduction-sev { background: var(--muted); color: var(--muted-foreground); }
-        .deduction-body { min-width: 0; }
-        .deduction-meta {
-          display: block;
-          margin-top: 0.25rem;
-          font-family: var(--mono);
-          font-size: 0.6875rem;
-          color: var(--muted-foreground);
-        }
-
-        /* Tables (shadcn Table-like) */
-        .table-wrap {
-          overflow-x: auto;
-          background: var(--card);
-          border: 1px solid var(--border);
-          border-radius: var(--radius);
-          margin-bottom: 1.5rem;
-        }
-        .device-table {
-          width: 100%;
-          border-collapse: collapse;
-          font-size: 0.875rem;
-        }
-        .device-table th,
-        .device-table td {
-          padding: 0.75rem 1rem;
-          text-align: left;
-          border-bottom: 1px solid var(--border);
-          height: 3rem;
-          vertical-align: middle;
-        }
-        .device-table th {
-          background: transparent;
-          color: var(--muted-foreground);
-          font-weight: 500;
-          font-family: var(--font);
-          font-size: 0.75rem;
-          text-transform: none;
-          letter-spacing: 0;
-          height: 2.75rem;
-        }
-        .device-table tbody tr:hover { background: color-mix(in srgb, var(--muted) 50%, transparent); }
-        .device-table tbody tr:last-child td { border-bottom: 0; }
-        .device-table .score { font-weight: 600; font-family: var(--mono); }
-        .device-table--simple td { font-size: 0.875rem; }
-        .device-table--wide { font-size: 0.75rem; font-family: var(--mono); min-width: max-content; }
-        .device-table--wide th {
-          white-space: normal;
-          min-width: 8.5rem;
-          max-width: 12rem;
-          line-height: 1.35;
-          vertical-align: bottom;
-          position: sticky;
-          top: 0;
-          z-index: 2;
-          background: var(--card);
-        }
-        .device-table--wide .col-head--key { min-width: 9rem; }
-        .device-table--wide .cell-stat {
-          max-width: 18rem;
-          min-width: 7rem;
-          vertical-align: top;
-          height: auto;
-          padding-top: 0.625rem;
-          padding-bottom: 0.625rem;
-        }
-        .device-table--wide .cell-stat__clamp {
-          display: -webkit-box;
-          -webkit-box-orient: vertical;
-          -webkit-line-clamp: 8;
-          overflow: hidden;
-          word-break: break-word;
-          white-space: pre-wrap;
-          line-height: 1.45;
-        }
-        .device-table--wide .cell-stat__body {
-          display: block;
-          word-break: break-word;
-          white-space: pre-wrap;
-          line-height: 1.55;
-        }
-        .device-table--wide td:first-child,
-        .device-table--wide th:first-child {
-          position: sticky;
-          left: 0;
-          z-index: 1;
-          background: var(--card);
-          box-shadow: 2px 0 4px rgba(0,0,0,.04);
-        }
-        .device-table--wide thead th:first-child { z-index: 3; }
-        .cell-stat--is-missing { color: var(--muted-foreground); font-style: italic; }
-        .cell-stat--is-bool { font-family: var(--font); font-weight: 600; }
-        .cell-stat--is-multiline { line-height: 1.55; }
-        .cell-deductions {
-          max-width: 24rem;
-          font-size: 0.75rem;
-          word-break: break-word;
-          vertical-align: top;
-        }
-        .col-serial { font-weight: 600; font-family: var(--mono); }
-        .grade-a, .grade-b { color: var(--cdi-foliage-green); font-weight: 600; }
-        .grade-c { color: var(--warn); font-weight: 600; }
-        .grade-d { color: #c65f00; font-weight: 600; }
-        .grade-f { color: var(--destructive); font-weight: 600; }
-        .status-healthy { color: var(--primary); }
-        .status-warning { color: var(--warn); }
-        .status-failed { color: var(--destructive); }
-
-        .nvme-json-blobs { display: none !important; }
-        .nvme-log-btns { display: flex; flex-direction: column; gap: 0.375rem; align-items: flex-start; }
-        .btn-json-log {
-          padding: 0.375rem 0.625rem;
-          border-radius: calc(var(--radius) - 2px);
-          border: 1px solid var(--border);
-          background: var(--card);
-          color: var(--foreground);
-          font-size: 0.6875rem;
-          font-weight: 500;
-          cursor: pointer;
-          font-family: var(--font);
-        }
-        .btn-json-log:hover { background: var(--muted); }
-        .cell-nvme-log-btns { max-width: 11rem; white-space: normal; vertical-align: top; }
-
-        .cdi-json-modal[hidden] { display: none !important; }
-        .cdi-json-modal:not([hidden]) {
-          position: fixed;
-          inset: 0;
-          z-index: 50;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-        }
-        .cdi-json-modal__backdrop {
-          position: absolute;
-          inset: 0;
-          background: rgba(28, 25, 23, 0.5);
-        }
-        .cdi-json-modal__dialog {
-          position: relative;
-          z-index: 1;
-          max-width: min(920px, 92vw);
-          max-height: 85vh;
-          width: 100%;
-          background: var(--card);
-          border-radius: var(--radius);
-          border: 1px solid var(--border);
-          box-shadow: 0 16px 48px rgba(0,0,0,0.18);
-          display: flex;
-          flex-direction: column;
-          overflow: hidden;
-        }
-        .cdi-json-modal__head {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 0.75rem;
-          padding: 0.75rem 1rem;
-          border-bottom: 1px solid var(--border);
-        }
-        .cdi-json-modal__title { font-size: 0.9375rem; margin: 0; font-weight: 600; }
-        .cdi-json-modal__close {
-          border: none;
-          background: transparent;
-          font-size: 1.25rem;
-          line-height: 1;
-          cursor: pointer;
-          color: var(--muted-foreground);
-          padding: 0.25rem 0.5rem;
-          border-radius: calc(var(--radius) - 2px);
-        }
-        .cdi-json-modal__close:hover { background: var(--muted); color: var(--foreground); }
-        .cdi-json-modal__pre {
-          margin: 0;
-          padding: 1rem;
-          overflow: auto;
-          flex: 1;
-          font-family: var(--mono);
-          font-size: 0.75rem;
-          line-height: 1.45;
-          white-space: pre-wrap;
-          word-break: break-word;
-        }
-
-        .page-foot {
-          margin-top: 2.5rem;
-          padding-top: 1.25rem;
-          border-top: 1px solid var(--border);
-          text-align: center;
-          font-size: 0.75rem;
-          color: var(--muted-foreground);
-        }
-        @media print {
-          .sidebar { display: none; }
-          .main { max-width: 100%; padding: 1rem; }
-          .tab-panel { display: block !important; page-break-before: always; }
-          .tab-panel:first-of-type { page-break-before: auto; }
-          .tab-panel--empty { display: none !important; }
-          /* A flex container cannot keep its items whole across a page break. */
-          .evidence-grid { display: block; }
-          .evidence-card { break-inside: avoid; margin-bottom: 1rem; }
-          .view-mode-bar { display: none; }
-        }
-        @media (max-width: 900px) {
-          body { flex-direction: column; }
-          .sidebar {
-            position: relative;
-            width: 100%;
-            min-height: unset;
-            flex-direction: row;
-            flex-wrap: wrap;
-            align-items: center;
-          }
-          .nav-tabs { flex-direction: row; flex-wrap: wrap; width: 100%; }
-          .main { padding: 1.25rem; }
-        }
-        """
