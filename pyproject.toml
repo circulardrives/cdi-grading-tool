@@ -56,6 +56,8 @@ dynamic = ["version"]
 [project.optional-dependencies]
 api = [
     "fastapi>=0.110.0",
+    "cryptography>=44",
+    "pyudev>=0.24; sys_platform == 'linux'",
     "pydantic>=2.0.0",
     "uvicorn>=0.29.0",
 ]
@@ -91,7 +93,7 @@ include-package-data = true
 [tool.setuptools.package-data]
 "cdi_health.mock_data" = ["**/*.json"]
 "cdi_health.config" = ["*.yaml"]
-"cdi_health.assets" = ["*.css", "*.svg"]
+"cdi_health.assets" = ["*.css", "*.svg", "*.js", "*.woff2", "*-OFL.txt"]
 
 [tool.setuptools_scm]
 write_to = "src/cdi_health/_version.py"

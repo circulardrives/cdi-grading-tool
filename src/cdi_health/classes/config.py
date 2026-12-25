@@ -26,6 +26,7 @@ Provides configurable thresholds loaded from YAML files.
 from __future__ import annotations
 
 import os
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,15 @@ except ImportError:
 
 # Default thresholds (fallback if no config file or yaml unavailable)
 DEFAULT_THRESHOLDS = {
+    "firmware_advisories": [
+        {
+            "vendor": "HPE?",
+            "model": "MO(?:0400JFFCF|0800JFFCH|1600JFFCK|3200JFFCL)",
+            "versions": [f"HPD{n}" for n in range(1, 8)],
+            "severity": "critical",
+            "url": "https://support.hpe.com/connect/s/softwaredetails?language=en_US&softwareId=MTX-c3ef73c05b084156ac0d872892&tab=releaseNotes",
+        }
+    ],
     "smart": {
         "expected_result": "Pass",
         "expected_self_test_result": "Pass",
@@ -75,7 +85,8 @@ DEFAULT_THRESHOLDS = {
         "wear_moderate_deduction": 5,
         "wear_high_deduction": 10,
         "wctt_warning_minutes": 0,
-        "cctt_critical_minutes": 0,
+        "cctt_critical_minutes": None,
+        "cctt_bands": {"B": 1, "C": 60, "D": 600},
         "ocp": {
             "enabled": True,
             "capacitor_health_min": 100,
@@ -240,6 +251,11 @@ def validate_thresholds(config: Any, schema: dict | None = None) -> list[str]:
         return [f"top level must be a mapping, got {_type_name(config)}"]
     _validate_node(config, schema, (), errors)
 
+    if "firmware_advisories" in config:
+        from cdi_health.classes.evidence import advisory_errors
+
+        errors.extend(advisory_errors(config["firmware_advisories"]))
+
     grading = config.get("grading")
     if isinstance(grading, dict):
         profile = grading.get("profile")
@@ -254,6 +270,14 @@ def validate_thresholds(config: Any, schema: dict | None = None) -> list[str]:
 
     nvme = config.get("nvme")
     if isinstance(nvme, dict):
+        limit = nvme.get("cctt_critical_minutes")
+        if limit is not None and (type(limit) is not int or limit < 0):
+            errors.append("nvme.cctt_critical_minutes must be null or a non-negative integer")
+        bands = nvme.get("cctt_bands")
+        if isinstance(bands, dict):
+            merged = {**DEFAULT_THRESHOLDS["nvme"]["cctt_bands"], **bands}
+            if not all(type(v) is int for v in merged.values()) or not 0 < merged["B"] < merged["C"] < merged["D"]:
+                errors.append("nvme.cctt_bands must be strictly increasing positive integer minutes (B < C < D)")
         # Checked here, not when it is first read: a typo used to surface in
         # the middle of a scan and drop every SSD from the results.
         exceeded = nvme.get("endurance_exceeded_grade")
@@ -489,7 +513,7 @@ class ThresholdConfig:
             if key in result and isinstance(result[key], dict) and isinstance(value, dict):
                 result[key] = self._merge_dicts(result[key], value)
             else:
-                result[key] = value
+                result[key] = deepcopy(value)
 
         return result
 
@@ -500,7 +524,7 @@ class ThresholdConfig:
             if isinstance(value, dict):
                 result[key] = self._deep_copy(value)
             else:
-                result[key] = value
+                result[key] = deepcopy(value)
         return result
 
     def get(self, *keys: str, default: Any = None) -> Any:
@@ -601,9 +625,9 @@ class ThresholdConfig:
         return self.get("nvme", "wctt_warning_minutes", default=0)
 
     @property
-    def nvme_cctt_critical_minutes(self) -> int:
+    def nvme_cctt_critical_minutes(self) -> int | None:
         """Critical Composite Temperature Time (minutes) above which to hard-fail."""
-        return self.get("nvme", "cctt_critical_minutes", default=0)
+        return self.get("nvme", "cctt_critical_minutes")
 
     @property
     def ocp_scoring_enabled(self) -> bool:

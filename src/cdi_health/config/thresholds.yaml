@@ -8,6 +8,14 @@
 # When --config is omitted, the CLI loads this packaged file automatically.
 #
 
+# Advisory flags prompt investigation. A custom list replaces the built-in list.
+firmware_advisories:
+  - vendor: 'HPE?'
+    model: 'MO(?:0400JFFCF|0800JFFCH|1600JFFCK|3200JFFCL)'
+    versions: [HPD1, HPD2, HPD3, HPD4, HPD5, HPD6, HPD7]
+    severity: critical
+    url: 'https://support.hpe.com/connect/s/softwaredetails?language=en_US&softwareId=MTX-c3ef73c05b084156ac0d872892&tab=releaseNotes'
+
 # SMART Status
 # Expected result for SMART overall health assessment
 smart:
@@ -63,9 +71,10 @@ nvme:
   wear_high_deduction: 10
 
   # Lifetime composite-temp exposure (SMART 02h WCTT / CCTT), minutes.
-  # CCTT > 0 → critical; WCTT > wctt_warning_minutes → warning.
+  # First minute in each CCTT grade band. Set cctt_critical_minutes: 0 to retain the old fail gate.
   wctt_warning_minutes: 0
-  cctt_critical_minutes: 0
+  cctt_bands: {B: 1, C: 60, D: 600}
+  cctt_critical_minutes: null
 
   # OCP SMART Additional Log (C0h) predictive-fail knobs (skipped when C0h absent).
   ocp:

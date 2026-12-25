@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- Back up the API data directory before upgrading. Scan history moves to SQLite on first startup. Existing JSON snapshots remain on disk. [Migration and rollback checks](docs/QA-history.md).
+- Lifetime NVMe thermal exposure caps grades by duration by default. Active critical thermal faults still fail. Enterprise SATA recognition can change the age cap. Review affected batches before disposition.
+- Use Bun 1.5.0 and reinstall from the frozen dashboard lockfile. Zod is updated to the patched 4.6 line.
+
+### Added
+
+- Searchable inventory, per-drive timelines, retest comparisons, batch workflow and disposition edits, labels, exports and fleet trends.
+- Explicit ATA/SAS self-tests, bridge and controller discovery, security and sanitize evidence, recording type and firmware warnings.
+- Saved JSON reports and scan exit policies. Optional named operators, audit history, signed batch certificates, hot-plug refresh and signed webhooks. [Configuration and limits](docs/TECHNICIAN_WORKFLOWS.md).
+- Standalone HTML reports with embedded dashboard fonts, light and dark themes, drive search, grade filters and per-drive evidence. Printing includes every drive even when the screen is filtered.
+
+### Changed
+
+- Overview opens on all drives and keeps **Worth a look** as a filter. The Drives page shows clickable grade counts. Both views use the recorded final grade and show when power-on hours limited the grade.
+
+### Fixed
+
+- On Linux, discovery skips a confirmed MegaRAID logical volume when smartctl also exposes physical targets on the same controller. Physical drives keep their individual transport selectors in reports.
+- Scans with `--ignore-nvme` can run without nvme-cli. They still use smartctl to discover controller members presented through SCSI.
+
 ## [0.14.1] - 2026-12-24
 
 This patch fixes inconsistent grading records, makes self-test results verifiable and improves privacy for shared mock exports.

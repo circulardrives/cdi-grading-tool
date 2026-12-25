@@ -10,6 +10,7 @@ import { Link, useLocation, useParams, useSearchParams } from "react-router-dom"
 import { ArrowLeftIcon, HardDriveIcon, RefreshCwIcon } from "lucide-react"
 
 import { Button } from "@workspace/ui/components/button"
+import { selfTestTarget } from "@/components/self-tests/self-test-format"
 import { Skeleton } from "@workspace/ui/components/skeleton"
 import {
   Tabs,
@@ -233,7 +234,7 @@ export function DriveDetailsPage() {
         <TabsContent value="self-tests" className="text-base">
           <SelfTestTab
             device={device}
-            selfTestHref={isNvme(device) ? selfTestHref : null}
+            selfTestHref={selfTestTarget(device) ? selfTestHref : null}
           />
         </TabsContent>
         {tabs.includes("errors") ? (

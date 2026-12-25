@@ -482,7 +482,7 @@ class SG3Utils:
 
 # smartctl -d values we pass through (e.g. "sat", "nvme", "scsi", "sat,12").
 # Anything else is rejected so a device type can never smuggle in extra args.
-SMARTCTL_DEVICE_TYPE_RE = re.compile(r"^[a-z][a-z0-9_+,]*$")
+SMARTCTL_DEVICE_TYPE_RE = re.compile(r"(?:[a-z][a-z0-9_+,]*|(?:sat\+)?areca,[0-9]+/[0-9]+)")
 
 
 class Smartctl:
@@ -516,7 +516,7 @@ class Smartctl:
             7: "S.M.A.R.T Self-test Log contains 1 or more record of failed self-tests",
         }
 
-        if device_type is not None and not SMARTCTL_DEVICE_TYPE_RE.match(device_type):
+        if device_type is not None and not SMARTCTL_DEVICE_TYPE_RE.fullmatch(device_type):
             raise ValueError(f"Invalid smartctl device type: {device_type!r}")
         self.device_type = device_type
 

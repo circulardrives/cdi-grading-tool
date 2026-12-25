@@ -67,45 +67,14 @@ except ImportError:
             __version__ = "dev"
 
 
-# Required tools for real device scanning
-REQUIRED_TOOLS = {
-    "nvme": ["nvme", "smartctl"],  # NVMe requires both nvme and smartctl
-    "ata": ["smartctl"],
-    "scsi": ["sg_map26", "sg_turs"],
-}
-
-# Default required tools (always checked)
-DEFAULT_REQUIRED_TOOLS = ["nvme", "smartctl"]
-
-
 def check_prerequisites(ignore_ata=False, ignore_nvme=False, ignore_scsi=False) -> list[str]:
-    """Check for required tools and return list of missing ones based on device types."""
-    missing = []
-
-    # Always check default required tools (nvme and smartctl)
-    for tool in DEFAULT_REQUIRED_TOOLS:
-        if not shutil.which(tool):
-            missing.append(tool)
-
-    # Check NVMe-specific tools if not ignoring NVMe (already checked above, but keep for clarity)
+    """smartctl discovers every protocol. Only require helpers for enabled protocols."""
+    required = ["smartctl"]
     if not ignore_nvme:
-        for tool in REQUIRED_TOOLS["nvme"]:
-            if tool not in DEFAULT_REQUIRED_TOOLS and not shutil.which(tool):
-                missing.append(tool)
-
-    # Check ATA tools if not ignoring ATA (smartctl is already checked above)
-    if not ignore_ata:
-        for tool in REQUIRED_TOOLS["ata"]:
-            if tool not in DEFAULT_REQUIRED_TOOLS and not shutil.which(tool):
-                missing.append(tool)
-
-    # Check SCSI tools if not ignoring SCSI
+        required.append("nvme")
     if not ignore_scsi:
-        for tool in REQUIRED_TOOLS["scsi"]:
-            if tool not in DEFAULT_REQUIRED_TOOLS and not shutil.which(tool):
-                missing.append(tool)
-
-    return missing
+        required.extend(("sg_map26", "sg_turs"))
+    return [tool for tool in required if not shutil.which(tool)]
 
 
 def load_threshold_config(config_path: str | None, grading_profile: str | None = None) -> None:
@@ -304,7 +273,24 @@ def cmd_scan(args: Namespace) -> int:
         logger.error("Formatting error: %s", e)
         return 1
 
-    return 0
+    return scan_exit_code(devices, getattr(args, "fail_on", None))
+
+
+def scan_exit_code(devices: list[dict], policy: str | None) -> int:
+    """Keep normal scans backward compatible. With 'any', failure takes precedence."""
+    if not policy:
+        return 0
+    from cdi_health.classes.revert import is_ungraded
+    from cdi_health.classes.scoring import calculate_health_score
+
+    unknown = False
+    for device in devices:
+        grade = device.get("final_grade") or device.get("cdi_grade") or device.get("health_grade")
+        if is_ungraded(device) or grade in ("U", "UNGRADED"):
+            unknown = True
+        elif policy in ("F", "any") and (grade or calculate_health_score(device).grade) == "F":
+            return 2
+    return 3 if unknown and policy in ("ungraded", "any") else 0
 
 
 def cmd_validate(args: Namespace) -> int:
@@ -404,6 +390,11 @@ def cmd_report(args: Namespace) -> int:
     # Setup logging
     setup_logging(verbose=args.verbose, no_color=args.no_color)
 
+    if getattr(args, "saved_scan", None) is not None:
+        from cdi_health.saved_report import saved_report
+
+        return saved_report(args)
+
     # Determine if using mock mode
     mock_mode = args.mock_data is not None or args.mock_file is not None
 
@@ -494,6 +485,158 @@ def cmd_selftest(args: Namespace) -> int:
         print(f"selftest {flag} needs --device (for example: --device /dev/nvme0).", file=sys.stderr)
         return 2
 
+    if args.device:
+        return _single_selftest(args)
+
+    # Batch operations remain NVMe-only. Adding SMART support must never silently
+    # expand the implicit set of disks that receive a hardware command.
+    return _batch_selftest(args)
+
+
+def _single_selftest(args: Namespace) -> int:
+    import time
+
+    from cdi_health.classes.exceptions import CommandException
+    from cdi_health.classes.nvme_selftest import (
+        CODE_EXTENDED,
+        CODE_SHORT,
+        MAX_STATUS_FAILURES,
+        NVMeSelfTest,
+        classify_result,
+        wait_for_new_entry,
+    )
+    from cdi_health.classes.smart_selftest import SMART_DISK, SmartSelfTest
+
+    device_path = args.device
+
+    try:
+        smart = SMART_DISK.fullmatch(device_path)
+        selftest = SmartSelfTest(device_path) if smart else NVMeSelfTest(device_path)
+
+        # Check support
+        if not selftest.is_supported():
+            logger.error("Device %s does not support self-test", device_path)
+            return 1
+
+        # Handle status request
+        if args.status:
+            status = selftest.get_current_status()
+            print(f"Self-Test Status for {device_path}:")
+            print(f"  Current Operation: {status['status']}")
+            print(f"  In Progress: {status['in_progress']}")
+
+            entries = status.get("entries") or selftest.get_results()["entries"]
+            if entries:
+                print(f"\nSelf-Test History ({len(entries)} entries):")
+                for i, entry in enumerate(entries[:10], 1):  # Show last 10
+                    print(f"  {i}. {entry.get('type_string', 'Unknown')} - {entry.get('result_string', 'Unknown')}")
+            else:
+                print("  No self-tests logged.")
+
+            if entries:
+                last_poh = entries[0].get("power_on_hours")
+                hours_since = None if smart else selftest.hours_since_last_test()
+                if hours_since is not None:
+                    print(
+                        f"\nLast Test: at {last_poh} power-on hours "
+                        f"({hours_since} power-on hours / ~{hours_since // 24} days ago)"
+                    )
+                elif last_poh is not None:
+                    print(f"\nLast Test: at {last_poh} power-on hours")
+            else:
+                print("\nNo previous self-tests found.")
+
+            failed = [] if smart else selftest.get_failed_tests()
+            if failed:
+                logger.warning("%d failed self-test(s) found in last 90 days", len(failed))
+
+            return 0
+
+        # Handle abort request
+        if args.abort:
+            logger.info("Aborting self-test on %s", device_path)
+            cmd = selftest.abort()
+            if cmd.return_code == 0:
+                logger.info("Self-test aborted successfully")
+                return 0
+            else:
+                error_msg = cmd.errors.decode("utf-8") if cmd.errors else "Unknown error"
+                logger.error("Error aborting self-test: %s", error_msg)
+                return 1
+
+        # Execute self-test
+        test_type = args.type
+        logger.info("Starting %s self-test on %s", test_type, device_path)
+        logger.info("Note: Extended tests may take several hours to complete")
+
+        # Snapshot the log so the finished test's entry can be identified later
+        baseline = None
+        if args.wait:
+            try:
+                baseline = selftest.get_results().get("entries", [])
+            except Exception as exc:
+                logger.debug("Could not read self-test log baseline: %s", exc)
+
+        expected_code = CODE_SHORT if test_type == "short" else CODE_EXTENDED
+        if test_type == "short":
+            cmd = selftest.execute_short()
+        else:
+            cmd = selftest.execute_extended()
+
+        if cmd.return_code == 0:
+            logger.info("%s self-test started successfully", test_type.capitalize())
+            if args.wait:
+                logger.info("Waiting for self-test to complete...")
+                logger.info("This may take a long time for extended tests")
+                failures = 0
+                while True:
+                    time.sleep(30)
+                    try:
+                        status = selftest.get_current_status()
+                    except CommandException:
+                        failures += 1
+                        if failures >= MAX_STATUS_FAILURES:
+                            raise
+                        continue
+                    failures = 0
+                    if not status["in_progress"]:
+                        logger.info("Self-test no longer running")
+                        entry = wait_for_new_entry(selftest, baseline, expected_code)
+                        if entry is None:
+                            logger.error("Self-test result unknown: no new entry for this test in the device log")
+                            return 1
+                        outcome = classify_result(entry.get("result"))
+                        label = entry.get("result_string", "Unknown")
+                        if outcome == "passed":
+                            logger.info("Self-test passed")
+                            return 0
+                        if outcome == "aborted":
+                            logger.warning("Self-test aborted: %s", label)
+                            return 1
+                        if outcome == "unknown":
+                            logger.error("Self-test result unrecognised: %s", label)
+                            return 1
+                        if entry.get("segment"):
+                            label = f"{label} (segment {entry['segment']})"
+                        logger.error("Self-test failed: %s", label)
+                        return 1
+            else:
+                logger.info("Use 'cdi-health selftest --device %s --status' to check progress", device_path)
+            return 0
+        else:
+            error_msg = cmd.errors.decode("utf-8") if cmd.errors else "Unknown error"
+            logger.error("Error starting self-test: %s", error_msg)
+            return 1
+
+    except CommandException as e:
+        logger.error("Command error: %s", e)
+        return 1
+    except Exception as e:
+        logger.error("Unexpected error: %s", e, exc_info=args.verbose)
+        return 1
+
+
+def _batch_selftest(args: Namespace) -> int:
     import time
 
     from cdi_health.classes.devices import Device
@@ -517,141 +660,6 @@ def cmd_selftest(args: Namespace) -> int:
         if outcome == "unknown":
             result["test_result_unknown"] = True
             result["test_error"] = f"Unrecognised self-test result: {entry.get('result_string', 'Unknown')}"
-
-    # If device specified, handle single device operations
-    if args.device:
-        device_path = args.device
-
-        # Check if device is NVMe
-        if not device_path.startswith("/dev/nvme"):
-            logger.error("Self-test currently only supports NVMe devices")
-            logger.error("Device %s is not an NVMe device", device_path)
-            return 1
-
-        try:
-            selftest = NVMeSelfTest(device_path)
-
-            # Check support
-            if not selftest.is_supported():
-                logger.error("Device %s does not support self-test", device_path)
-                return 1
-
-            # Handle status request
-            if args.status:
-                status = selftest.get_current_status()
-                print(f"Self-Test Status for {device_path}:")
-                print(f"  Current Operation: {status['status']}")
-                print(f"  In Progress: {status['in_progress']}")
-
-                entries = status.get("entries") or selftest.get_results()["entries"]
-                if entries:
-                    print(f"\nSelf-Test History ({len(entries)} entries):")
-                    for i, entry in enumerate(entries[:10], 1):  # Show last 10
-                        print(f"  {i}. {entry.get('type_string', 'Unknown')} - {entry.get('result_string', 'Unknown')}")
-                else:
-                    print("  No self-tests logged.")
-
-                if entries:
-                    last_poh = entries[0].get("power_on_hours")
-                    hours_since = selftest.hours_since_last_test()
-                    if hours_since is not None:
-                        print(
-                            f"\nLast Test: at {last_poh} power-on hours "
-                            f"({hours_since} power-on hours / ~{hours_since // 24} days ago)"
-                        )
-                    elif last_poh is not None:
-                        print(f"\nLast Test: at {last_poh} power-on hours")
-                else:
-                    print("\nNo previous self-tests found.")
-
-                failed = selftest.get_failed_tests()
-                if failed:
-                    logger.warning("%d failed self-test(s) found in last 90 days", len(failed))
-
-                return 0
-
-            # Handle abort request
-            if args.abort:
-                logger.info("Aborting self-test on %s", device_path)
-                cmd = selftest.abort()
-                if cmd.return_code == 0:
-                    logger.info("Self-test aborted successfully")
-                    return 0
-                else:
-                    error_msg = cmd.errors.decode("utf-8") if cmd.errors else "Unknown error"
-                    logger.error("Error aborting self-test: %s", error_msg)
-                    return 1
-
-            # Execute self-test
-            test_type = args.type
-            logger.info("Starting %s self-test on %s", test_type, device_path)
-            logger.info("Note: Extended tests may take several hours to complete")
-
-            # Snapshot the log so the finished test's entry can be identified later
-            baseline = None
-            if args.wait:
-                try:
-                    baseline = selftest.get_results().get("entries", [])
-                except Exception as exc:
-                    logger.debug("Could not read self-test log baseline: %s", exc)
-
-            expected_code = CODE_SHORT if test_type == "short" else CODE_EXTENDED
-            if test_type == "short":
-                cmd = selftest.execute_short()
-            else:
-                cmd = selftest.execute_extended()
-
-            if cmd.return_code == 0:
-                logger.info("%s self-test started successfully", test_type.capitalize())
-                if args.wait:
-                    logger.info("Waiting for self-test to complete...")
-                    logger.info("This may take a long time for extended tests")
-                    failures = 0
-                    while True:
-                        time.sleep(30)
-                        try:
-                            status = selftest.get_current_status()
-                        except CommandException:
-                            failures += 1
-                            if failures >= MAX_STATUS_FAILURES:
-                                raise
-                            continue
-                        failures = 0
-                        if not status["in_progress"]:
-                            logger.info("Self-test no longer running")
-                            entry = wait_for_new_entry(selftest, baseline, expected_code)
-                            if entry is None:
-                                logger.error("Self-test result unknown: no new entry for this test in Log Page 06h")
-                                return 1
-                            outcome = classify_result(entry.get("result"))
-                            label = entry.get("result_string", "Unknown")
-                            if outcome == "passed":
-                                logger.info("Self-test passed")
-                                return 0
-                            if outcome == "aborted":
-                                logger.warning("Self-test aborted: %s", label)
-                                return 1
-                            if outcome == "unknown":
-                                logger.error("Self-test result unrecognised: %s", label)
-                                return 1
-                            if entry.get("segment"):
-                                label = f"{label} (segment {entry['segment']})"
-                            logger.error("Self-test failed: %s", label)
-                            return 1
-                else:
-                    logger.info("Use 'cdi-health selftest --device %s --status' to check progress", device_path)
-                return 0
-            else:
-                error_msg = cmd.errors.decode("utf-8") if cmd.errors else "Unknown error"
-                logger.error("Error starting self-test: %s", error_msg)
-                return 1
-
-        except CommandException as e:
-            logger.error("Command error: %s", e)
-            return 1
-        except Exception as e:
-            logger.error("Unexpected error: %s", e, exc_info=args.verbose)
-            return 1
 
     # No device specified - scan all NVMe devices and run tests
     try:
@@ -1214,6 +1222,10 @@ Examples:
     # Subcommands
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
+    verify_parser = subparsers.add_parser("verify", help="Verify a signed scan with a trusted Ed25519 public key")
+    verify_parser.add_argument("file")
+    verify_parser.add_argument("--public-key", required=True)
+
     # Scan command
     scan_parser = subparsers.add_parser(
         "scan",
@@ -1221,6 +1233,11 @@ Examples:
         description="Scan storage devices and display health information.",
     )
     add_common_arguments(scan_parser)
+    scan_parser.add_argument(
+        "--fail-on",
+        choices=["F", "ungraded", "any"],
+        help="After output, exit 2 on F or 3 for ungraded (any selects both, F first).",
+    )
     scan_parser.add_argument(
         "-o",
         "--output",
@@ -1270,6 +1287,9 @@ Examples:
     )
     add_common_arguments(report_parser)
     report_parser.add_argument(
+        "--from", dest="saved_scan", metavar="FILE", help="Render a saved scan JSON without rescanning or regrading"
+    )
+    report_parser.add_argument(
         "--format",
         choices=["html", "pdf", "csv"],
         default="html",
@@ -1285,7 +1305,7 @@ Examples:
     selftest_parser = subparsers.add_parser(
         "selftest",
         help="Run device self-tests",
-        description="Execute and manage device self-tests (NVMe only). By default, finds all NVMe devices that support self-test and runs short tests.",
+        description="Manage NVMe or explicit ATA/SAS (/dev/sdX) self-tests. By default, finds all NVMe devices that support self-test and runs short tests.",
     )
     # Only offer options supported by this live hardware command. In
     # particular --mock-data/--mock-file/--ignore-nvme must fail at parse time.
@@ -1399,6 +1419,31 @@ def _dispatch_command(parser: argparse.ArgumentParser, args: argparse.Namespace)
         if not hasattr(args, "output"):
             args.output = "table"
         return cmd_scan(args)
+    elif args.command == "verify":
+        import json
+        from pathlib import Path
+
+        try:
+            from cdi_health.certificates import verify
+
+            result = verify(json.loads(Path(args.file).read_bytes()), Path(args.public_key))
+            print(
+                json.dumps(
+                    {
+                        "verified": True,
+                        "station": result["station"],
+                        "scan_id": result["scan"]["id"],
+                        "mock": result["scan"]["mock"],
+                    }
+                )
+            )
+        except ImportError:
+            print("Install cdi-health with the api extra to verify certificates", file=sys.stderr)
+            return 1
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f"Verification failed: {exc}", file=sys.stderr)
+            return 1
+        return 0
     elif args.command == "validate":
         return cmd_validate(args)
     elif args.command == "report":

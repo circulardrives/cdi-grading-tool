@@ -56,6 +56,7 @@ from cdi_health.classes.config import (
     ThresholdConfig,
     get_config,
 )
+from cdi_health.classes.evidence import drive_classification, matched_advisories
 from cdi_health.classes.nvme_selftest import classify_result
 from cdi_health.classes.revert import missing_defect_data, tur_not_ready_waived
 
@@ -117,6 +118,8 @@ class HealthScore:
     certification_rationale: str = ""
     # Drive class used for age-cap table selection (§5): "consumer" | "enterprise"
     drive_class: str = "consumer"
+    drive_class_reason: str = ""
+    firmware_advisories: list[dict] = dataclass_field(default_factory=list)
     # Stage 2 age-cap grade (§5 / #115); "A" means no cap applied
     age_cap_grade: str = "A"
     # Stage 3 defect-only grade after worst-attribute-wins + multi-factor (§12.4/§12.5)
@@ -149,6 +152,8 @@ class HealthScore:
             "certification_rationale": self.certification_rationale,
             "revert_certified": self.certification,
             "drive_class": self.drive_class,
+            "drive_class_reason": self.drive_class_reason,
+            "firmware_advisories": self.firmware_advisories,
             "age_cap_grade": self.age_cap_grade,
             "defect_grade": self.defect_grade,
             "attribute_grades": {k: dict(v) for k, v in self.attribute_grades.items()},
@@ -232,11 +237,16 @@ class HealthScoreCalculator:
         Dispatches to ``_calculate_binary`` or ``_calculate_abcdf`` based on
         ``grading.profile`` (#115 / #125).
         """
+        drive_class, reason = drive_classification(device)
         if self.config.grading_profile == GRADING_PROFILE_BINARY:
-            return self._calculate_binary(device)
-        return self._calculate_abcdf(device)
+            result = self._calculate_binary(device, drive_class)
+        else:
+            result = self._calculate_abcdf(device, drive_class)
+        result.drive_class_reason = reason
+        result.firmware_advisories = matched_advisories(device, self.config.get("firmware_advisories"))
+        return result
 
-    def _calculate_binary(self, device: dict) -> HealthScore:
+    def _calculate_binary(self, device: dict, drive_class: str) -> HealthScore:
         """
         CDI v0.11.0-compatible binary/numeric scoring (profile=binary).
 
@@ -320,7 +330,7 @@ class HealthScoreCalculator:
             certification_rationale=rationale,
             grading_profile=GRADING_PROFILE_BINARY,
             base_score=0 if has_hard_failure or has_failed_selftest else 100,
-            drive_class=self._determine_drive_class(device),
+            drive_class=drive_class,
             age_cap_grade="A",
             defect_grade=grade,
             attribute_grades={},
@@ -328,14 +338,13 @@ class HealthScoreCalculator:
             fail_gates=fail_gates,
         )
 
-    def _calculate_abcdf(self, device: dict) -> HealthScore:
+    def _calculate_abcdf(self, device: dict, drive_class: str) -> HealthScore:
         """Revert Standard v2.0 graduated pipeline (profile=abcdf)."""
         deductions: list[ScoreDeduction] = []
         attribute_grades: dict[str, dict] = {}
 
         # Get device protocol type and drive class (§5 age-cap table selection)
         protocol = str(device.get("transport_protocol") or "").strip().upper()
-        drive_class = self._determine_drive_class(device)
 
         # ---- Stage 1: universal fail-gates (§4) ----
         deductions.extend(self._check_operational_state(device))
@@ -488,22 +497,6 @@ class HealthScoreCalculator:
                 attribute_grade=cap if attribute_grades is not None else None,
             )
         ]
-
-    @staticmethod
-    def _determine_drive_class(device: dict) -> str:
-        """
-        Determine consumer vs enterprise drive class for age-cap table selection (§5).
-
-        Explicit device["drive_class"] wins; otherwise SCSI/SAS and NVMe are
-        treated as enterprise and ATA/SATA (and unknown) as consumer.
-        """
-        explicit = str(device.get("drive_class") or "").strip().lower()
-        if explicit in ("consumer", "enterprise"):
-            return explicit
-        protocol = str(device.get("transport_protocol") or "").strip().upper()
-        if protocol in ("SCSI", "SAS", "NVME"):
-            return "enterprise"
-        return "consumer"
 
     def _band_base_score(self, grade: str) -> int:
         """Representative 0-100 score for a final letter grade band."""
@@ -1477,7 +1470,7 @@ class HealthScoreCalculator:
     @staticmethod
     def _selftest_entry_hours(entry: dict) -> int | None:
         """Power-on hours at which a self-test log entry was recorded."""
-        for key in ("lifetime_hours", "power_on_hours"):
+        for key in ("lifetime_hours", "power_on_hours", "accumulated_power_on_hours"):
             value = HealthScoreCalculator._coerce_int(entry.get(key))
             if value is not None:
                 return value
@@ -1512,35 +1505,31 @@ class HealthScoreCalculator:
     @staticmethod
     def _ata_scsi_selftest_entry_failed(entry: dict) -> bool:
         """True when an ATA/SCSI self-test entry reports a completed failure."""
-        status = entry.get("status")
-        if isinstance(status, dict):
-            if "passed" in status:
-                # Explicit pass/fail; ignore in-progress / aborted-by-host (passed absent or None)
-                passed = status.get("passed")
-                if passed is None:
-                    return False
-                return passed is False
-            status_string = str(status.get("string") or "").lower()
-            if any(token in status_string for token in ("in progress", "aborted", "interrupted")):
-                return False
-            return "fail" in status_string or "error" in status_string
-
-        # SCSI dumps sometimes use flat result/string fields
-        for key in ("result", "self_test_result", "result_string"):
+        if entry.get("self_test_in_progress"):
+            return False
+        for key in ("status", "result", "self_test_result", "result_string"):
             value = entry.get(key)
             if value is None:
                 continue
             if isinstance(value, bool):
-                return value is False
-            text = str(value).lower()
-            if any(token in text for token in ("in progress", "aborted", "interrupted")):
+                return not value
+            info = value if isinstance(value, dict) else {}
+            text = str(info.get("string") if info else value).lower()
+            if any(x in text for x in ("in progress", "aborted", "interrupted", "without error", "without failure")):
                 return False
+            if isinstance(info.get("passed"), bool):
+                return not info["passed"]
+            raw = info.get("value", value)
+            if type(raw) is int:
+                if key == "status":
+                    return 3 <= (raw >> 4) <= 8
+                return 3 <= raw <= 7
             if "fail" in text or "error" in text:
                 return True
         return False
 
     # ------------------------------------------------------------------
-    # NVMe checks (§9 — fail-gates and wear tiers)
+    # NVMe metrics
     # ------------------------------------------------------------------
 
     def _check_nvme_metrics(self, device: dict, attribute_grades: dict | None = None) -> list[ScoreDeduction]:
@@ -1588,7 +1577,7 @@ class HealthScoreCalculator:
         deductions.extend(self._check_nvme_egcws(device))
 
         # Lifetime composite-temp exposure (WCTT / CCTT)
-        deductions.extend(self._check_nvme_temp_time(device))
+        deductions.extend(self._check_nvme_temp_time(device, attribute_grades))
 
         # Media errors
         media_errors = device.get("media_errors", 0) or 0
@@ -1674,26 +1663,50 @@ class HealthScoreCalculator:
             )
         ]
 
-    def _check_nvme_temp_time(self, device: dict) -> list[ScoreDeduction]:
+    def _check_nvme_temp_time(self, device: dict, attribute_grades: dict | None = None) -> list[ScoreDeduction]:
         """Score lifetime WCTT / CCTT minutes from SMART health log."""
         deductions: list[ScoreDeduction] = []
 
-        cctt = device.get("critical_comp_time")
-        try:
-            cctt_i = int(cctt) if cctt is not None else None
-        except (TypeError, ValueError):
-            cctt_i = None
-        if cctt_i is not None and cctt_i > self.config.nvme_cctt_critical_minutes:
+        minutes = self._coerce_int(device.get("critical_comp_time"))
+        limit = self.config.nvme_cctt_critical_minutes
+        if minutes is not None and limit is not None and minutes > limit:
             deductions.append(
                 ScoreDeduction(
-                    reason="Critical composite temperature time (CCTT) > 0",
+                    reason="Critical composite temperature time (CCTT) exceeds configured limit",
                     points=self.TEMP_CRITICAL_DEDUCTION,
                     severity="critical",
                     field="critical_comp_time",
-                    value=cctt_i,
-                    threshold=self.config.nvme_cctt_critical_minutes,
+                    value=minutes,
+                    threshold=limit,
                 )
             )
+        elif minutes is not None and minutes > 0:
+            bands = self.config.get("nvme", "cctt_bands")
+            for grade, points in (("D", 30), ("C", 20), ("B", 10)):
+                if minutes < bands[grade]:
+                    continue
+                if attribute_grades is not None:
+                    attribute_grades["critical_comp_time"] = {
+                        "value": minutes,
+                        "grade": grade,
+                        "threshold": bands[grade],
+                    }
+                else:
+                    # Binary uses numeric scores. Ensure the result cannot cross back into a better grade.
+                    previous = GRADE_ORDER[_GRADE_RANK[grade] - 1]
+                    points = max(points, 101 - self._grade_floor(previous))
+                deductions.append(
+                    ScoreDeduction(
+                        reason=f"Lifetime critical temperature exposure (CCTT), maximum grade {grade}",
+                        points=points,
+                        severity="warning",
+                        field="critical_comp_time",
+                        value=minutes,
+                        threshold=bands[grade],
+                        attribute_grade=grade if attribute_grades is not None else None,
+                    )
+                )
+                break
 
         wctt = device.get("warning_temp_time")
         try:

@@ -342,3 +342,49 @@ def test_empty_categories_are_marked_so_print_can_skip_them(tmp_path: Path, mock
     all_panels = re.findall(r'<section class="tab-panel[^"]*" data-panel="([^"]+)"', page)
     assert len(all_panels) - len(empty_panels) == 1
     assert ".tab-panel--empty { display: none !important; }" in page
+
+
+def test_standalone_html_uses_the_recorded_grades_and_includes_assets(tmp_path: Path) -> None:
+    devices = [
+        {
+            "transport_protocol": "NVMe",
+            "serial_number": "SN-1",
+            "machine_name": 'bench "one"',
+            "model_number": "<script>unsafe()</script>",
+            "final_grade": "B",
+            "defect_grade": "A",
+            "age_cap_grade": "B",
+            "health_grade": "A",
+            "health_score": 85,
+            "health_status": "Good",
+        },
+        {"transport_protocol": "NVMe", "serial_number": "SN-2", "final_grade": "A", "health_score": 100},
+    ]
+    output = tmp_path / "fleet.html"
+    ReportGenerator(preserve_grades=True).generate_html(devices, str(output), source_label="Fleet <test>")
+    page = output.read_text(encoding="utf-8")
+    assert page.count("data:font/woff2;base64,d09GMg") == 2
+    assert "SIL OPEN FONT LICENSE" in page.upper()
+    assert not re.search(r'<(?:script|link|img)\b[^>]*(?:src|href)=|@import|url\(["\']?https?:', page)
+    assert "localStorage" not in page
+    assert 'id="category"' not in page  # Only one drive type, no empty SATA tab on load.
+    assert re.findall(r'<tr data-grade="(.*?)">', page) == ["B", "A"]
+    assert "Excellent <b>1</b>" in page and "Good <b>1</b>" in page
+    assert "Defect grade A · Age cap B · Final grade B" in _evidence_cards(page)["SN-1"]
+    assert "Fleet &lt;test&gt;" in page
+    assert "<script>unsafe()" not in page
+    assert "bench &quot;one&quot;" in page
+
+
+def test_report_filters_only_include_populated_types_and_keep_ungraded_drives(tmp_path: Path) -> None:
+    output = tmp_path / "mixed.html"
+    devices = [
+        {"report_category": "NVMe SSD", "serial_number": "shared", "final_grade": "F"},
+        {"report_category": "Unrecognized", "serial_number": "shared", "final_grade": "UNGRADED"},
+    ]
+    ReportGenerator(preserve_grades=True).generate_html(devices, str(output))
+    page = output.read_text(encoding="utf-8")
+    assert re.findall(r'<option value="([^"]*)">', page) == ["", "nvme-ssd", "other"]
+    assert re.findall(r'<tr data-grade="(.*?)">', page) == ["F", "U"]
+    assert page.count('<article class="evidence-card">') == 2
+    assert "Ungraded <b>1</b>" in page

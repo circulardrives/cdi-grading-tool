@@ -40,12 +40,13 @@ See [Team testing](../docs/TEAM_TESTING.md) and [Technician deployment](../docs/
 
 ## Local development (bun)
 
-Requires [bun](https://bun.sh) 1.3+.
+Use [Bun](https://bun.sh) 1.5.0.
 
 ```bash
 cd dashboard
 cp apps/web/.env.example apps/web/.env.local
-bun install
+bun install --frozen-lockfile
+bun run test
 bun run dev
 ```
 
@@ -121,3 +122,13 @@ npx wrangler deploy -c dashboard/apps/web/wrangler.demo.jsonc
   constant, so the demo backend and data are never bundled. The demo build
   writes `dist-demo/` (SPA fallback comes from `wrangler.demo.jsonc`) and the page title
   "CDI Health — Demo".
+
+## Inventory and signed scans
+
+Inventory lists the latest saved reading per usable serial across all benches. Search by barcode, serial, model, asset tag, operator or location. Open a serial to compare two scans, or select drives on one page to edit records and print labels. Assign asset tags one drive at a time. Blank fields in a batch leave existing values intact. Dispositions record decisions and cannot erase media. Trends counts repeated observations, including drives that lack serials.
+
+The dashboard listens to scan and disposition events through its existing API proxy. Use a proxy identity with the intended role. A shared proxy token attributes actions to that identity. The public static demo omits inventory, certificates and live subscriptions.
+
+For signed records, open **Reports → Scan history**, select the saved scan and choose **Issue signed certificate**. Signing requires named operators, a supervisor or administrator, and a configured station key. A station without signing still supports viewing scans and creating ordinary reports. Keep the signed JSON with its printed summary. The QR code on the summary identifies that exact download by SHA-256. Verify the signature with a trusted station key separately. QR checksums require HTTPS or localhost.
+
+See the [dashboard test plan](../docs/QA-dashboard.md) for validation steps.

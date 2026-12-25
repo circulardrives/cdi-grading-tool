@@ -38,6 +38,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 # Exceptions
+from cdi_health.classes.evidence import (
+    collect_evidence,
+    is_megaraid_volume,
+    is_raid,
+    megaraid_buses,
+    passthrough_type,
+    raid_target,
+)
 from cdi_health.classes.exceptions import CommandException, DevicesException
 
 # Helpers
@@ -283,7 +291,11 @@ class Device:
 
         # Use provided SG3Utils or create a single instance (tool paths are
         # class-cached; reuse the same object when the mapped path matches).
-        if sg3utils_provider:
+        if is_raid(smartctl_device_type):
+            # An HBA path is shared across slots. TUR on it cannot identify this disk.
+            self.dut_sg = self.dut
+            self.state = "Unknown"
+        elif sg3utils_provider:
             sg_mapped = sg3utils_provider.sg_map26()
             self.dut_sg: str = sg_mapped if sg_mapped else self.dut
             self.state: str = sg3utils_provider.test_unit_ready() or "Unknown"
@@ -481,6 +493,20 @@ class Device:
         # Collect Smartctl Information as JSON
         self.smartctl_json = self.smartctl.get_all_as_json()
 
+        self.transport = passthrough_type(getattr(self.smartctl, "device_type", None)) or passthrough_type(
+            (self.smartctl_json.get("device") or {}).get("type")
+        )
+        evidence = collect_evidence(
+            self.smartctl_json,
+            self.dut,
+            live=not _uses_offline_data(self) and self.transport in (None, "sat"),
+        )
+        self.__dict__.update(evidence)
+        if self.recording_type in ("device-managed", "drive-managed SMR"):
+            self.warning_flags.append("SMR_DRIVE")
+        elif self.recording_type != "unknown":
+            self.warning_flags.append("ZONED_DRIVE")
+
         # Check Transport Protocol - ! MUST BE BEFORE MEDIA !
         self.transport_protocol = self.determine_transport_protocol
 
@@ -518,8 +544,18 @@ class Device:
         graded from missing/defaulted data.
         """
 
-        self.security_locked = self._detect_security_locked()
+        self.security_locked = self._detect_security_locked() or getattr(self, "sed_locked", None) is True
         self.smart_data_readable = self._detect_smart_data_readable()
+
+        if getattr(self, "transport", None):
+            from cdi_health.classes.revert import missing_defect_data
+
+            status = self.smartctl_json.get("smart_status") or {}
+            if not isinstance(status.get("passed"), bool):
+                # Absent overall SMART status through a bridge cannot establish a failure or a pass.
+                self.smart_data_readable = False
+            if not self.smart_data_readable or missing_defect_data(self.to_dict(pop=True)):
+                self.warning_flags.append("PASSTHROUGH_INCOMPLETE")
 
         if self.security_locked:
             self._mark_ungraded("SECURITY_LOCKED")
@@ -1014,7 +1050,9 @@ class Devices:
 
         # Loop Devices — smartctl omits "devices" entirely when none are visible
         # (e.g. an API container without /dev access); that is zero drives, not an error.
-        for device in json_output.get("devices") or []:
+        discovered = json_output.get("devices") or []
+        buses = megaraid_buses(discovered)
+        for device in discovered:
             # If Open Error in Drive
             if "open_error" in device:
                 # Append to Failure List
@@ -1023,16 +1061,19 @@ class Devices:
                 # Continue
                 continue
 
-            # If MegaRAID Bus — cannot be graded through the controller;
-            # record it so it surfaces as UNGRADED instead of vanishing (§15.6)
-            if device["name"].startswith("/dev/bus"):
+            if is_megaraid_volume(device, buses):
+                logger.info("Skipping MegaRAID logical volume %s alongside physical targets", device["name"])
+                continue
+
+            # Only a concrete, recognized slot may address an individual RAID disk.
+            if raid_target(device["name"], device.get("type")) and not is_raid(device.get("type")):
                 failure = dict(device)
                 failure["error"] = "RAID controller passthrough not supported"
                 self.failures.append(failure)
                 continue
 
             # Get Type
-            device_type = device["protocol"]
+            device_type = device.get("protocol")
 
             # If Device Type is ATA and Ignore is True, skip the device
             if device_type == "ATA" and self.ignore_ata:
@@ -1141,15 +1182,14 @@ class Devices:
         """
         smartctl ``-d`` type to force for a scanned drive.
 
-        Only the Synology /dev/sataN disks get one: every other drive keeps
-        smartctl autodetection (and the sg-mapped path), so the commands issued
-        for them are unchanged.
+        Keep the reported bridge/controller slot for passthrough devices.
+        Standard direct-access drives continue to use smartctl autodetection.
         """
         name = str(drive.get("name") or "")
         in_dev_root = os.path.dirname(name) == os.path.normpath(self.dev_root)
         if in_dev_root and self.SYNOLOGY_SATA_RE.match(os.path.basename(name)):
             return self.SYNOLOGY_SATA_DEVICE_TYPE
-        return None
+        return passthrough_type(drive.get("type"))
 
     @staticmethod
     def _ungraded_placeholder(failure: dict) -> dict:
@@ -1159,9 +1199,11 @@ class Devices:
         error = str(failure.get("error") or failure.get("open_error") or "Device could not be opened")
         error_l = error.lower()
 
-        if "usb" in device_type or "usb" in error_l:
+        if raid_target(str(name), device_type):
+            reason = "RAID_PASSTHROUGH_FAILURE"
+        elif device_type.startswith(("usb", "snt", "sat")) or "usb" in error_l:
             reason = "USB_PASSTHROUGH_FAILURE"
-        elif "megaraid" in device_type or "raid" in device_type or str(name).startswith("/dev/bus"):
+        elif "raid" in device_type:
             reason = "RAID_PASSTHROUGH_FAILURE"
         elif "timed out" in error_l or "timeout" in error_l:
             reason = "DEVICE_TIMEOUT"
@@ -1187,6 +1229,7 @@ class Devices:
             "serial_number": serial,
             "firmware_revision": "Not Reported",
             "transport_protocol": failure.get("protocol", "Unknown"),
+            "transport": passthrough_type(device_type),
             "media_type": "Not Reported",
             "smart_status": None,
             "power_on_hours": None,
@@ -1219,14 +1262,16 @@ class Devices:
         except CommandException as exception:
             # Record and surface the failure instead of silently dropping the drive
             logger.warning("Device analysis failed for %s: %s", device_id, exception)
-            self.failures.append({"name": device_id, "error": str(exception)})
+            self.failures.append({"name": device_id, "type": device_type, "error": str(exception)})
             return False
 
         # If unexpected Exception (e.g. malformed smartctl JSON structure)
         except Exception as exception:
             # One bad drive must not kill the whole scan
             logger.warning("Unexpected error analysing %s: %s", device_id, exception, exc_info=True)
-            self.failures.append({"name": device_id, "error": f"{type(exception).__name__}: {exception}"})
+            self.failures.append(
+                {"name": device_id, "type": device_type, "error": f"{type(exception).__name__}: {exception}"}
+            )
             return False
 
         # Get Drive
@@ -1718,8 +1763,8 @@ class NVMeProtocol:
             device.logical_sector_size = int(smartctl.get("logical_block_size", 0))
             device.physical_sector_size = int(smartctl.get("physical_block_size", 0))
 
-        # Offline (mock/export) data: never shell out to real hardware tools
-        elif _uses_offline_data(device):
+        # Offline and bridged NVMe drives have no local NVMe controller to query.
+        elif _uses_offline_data(device) or device.transport:
             pass
 
         # Else
@@ -1786,7 +1831,7 @@ class NVMeProtocol:
         # If Namespaces are 0
         if device.nvme_namespaces == 0:
             # Exports / some JSON only have nvme_number_of_namespaces; avoid extra smartctl call
-            if smartctl.get("nvme_number_of_namespaces") or _uses_offline_data(device):
+            if smartctl.get("nvme_number_of_namespaces") or _uses_offline_data(device) or device.transport:
                 device.nvme_namespaces = {}
             else:
                 # Get Namespaces
@@ -1926,7 +1971,7 @@ class NVMeProtocol:
         ocp_embedded = smartctl.get("ocp_smart_log")
         if isinstance(ocp_embedded, dict) and ocp_embedded:
             device.ocp_smart_log = ocp_embedded
-        elif not _uses_offline_data(device):
+        elif not _uses_offline_data(device) and not device.transport:
             try:
                 ns_path = NVMeProtocol.nvme_namespace_block_path(device.dut)
                 nvme_path = resolve_tool_path("nvme", fallback="/usr/sbin/nvme")
@@ -2054,8 +2099,11 @@ class SCSIProtocol:
                 # Skip
                 continue
 
-            # Append Key
-            self_tests.append(value)
+            # smartctl may return separate numbered entries or one nested table.
+            if isinstance(value, dict) and isinstance(value.get("table"), list):
+                self_tests.extend(value["table"])
+            else:
+                self_tests.append(value)
 
         # Set Self Tests
         device.smart_self_tests: list = self_tests

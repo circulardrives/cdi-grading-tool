@@ -17,7 +17,7 @@ import {
   useOverviewData,
   worthALook,
 } from "@/pages/overview/overview-data"
-import { WorthALook } from "@/pages/overview/worth-a-look"
+import { OverviewDrives } from "@/pages/overview/overview-drives"
 
 function OverviewSkeleton() {
   return (
@@ -75,7 +75,11 @@ export function OverviewPage() {
         <BenchesCard benches={data.benches} scanning={data.scanning} />
       </div>
       {data.drives.length > 0 ? (
-        <WorthALook drives={look} totalDrives={data.drives.length} />
+        <OverviewDrives
+          key={data.scopeId ?? "all"}
+          drives={data.drives}
+          review={look}
+        />
       ) : null}
     </div>
   )

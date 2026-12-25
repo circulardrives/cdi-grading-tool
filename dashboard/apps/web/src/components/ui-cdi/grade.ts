@@ -96,7 +96,7 @@ export function gradeOf(device: DeviceRecord): GradeLetter | null {
     return "UNGRADED"
   }
   return (
-    normalizeGrade(device.health_grade) ?? normalizeGrade(device.final_grade)
+    normalizeGrade(device.final_grade) ?? normalizeGrade(device.health_grade)
   )
 }
 
@@ -135,12 +135,6 @@ export function countByGrade(
 // Why this grade
 // ---------------------------------------------------------------------------
 
-/** Default §5 age-cap table (config/thresholds.yaml grading.age_cap). */
-const AGE_CAP_HOURS: Record<string, Partial<Record<GradeLetter, number>>> = {
-  enterprise: { B: 40000, C: 60000 },
-  consumer: { B: 20000, D: 60000 },
-}
-
 const RANK: Record<string, number> = { A: 0, B: 1, C: 2, D: 3, F: 4 }
 
 function toNumber(value: unknown): number | null {
@@ -176,6 +170,10 @@ const UNGRADED_REASON_TEXT: Record<string, string> = {
 }
 
 const FLAG_TEXT: Record<string, string> = {
+  PASSTHROUGH_INCOMPLETE: "The adapter did not return all health readings",
+  FIRMWARE_ADVISORY: "Review the firmware advisory before reusing this drive",
+  ZONED_DRIVE: "Check that the intended system supports zoned storage",
+  SMR_DRIVE: "Check workload suitability for shingled magnetic recording",
   TUR_NOT_READY:
     "Readiness check not supported by this firmware — health data is fine",
   TUR_UNAVAILABLE:
@@ -244,20 +242,16 @@ function deductionsOf(device: DeviceRecord): ScoreDeduction[] {
 
 function ageSentence(device: DeviceRecord, cap: GradeLetter): string {
   const hours = toNumber(device.power_on_hours)
-  const driveClass = (device.drive_class ?? "").toLowerCase()
-  const table = AGE_CAP_HOURS[driveClass]
-  // The table lists the hours above which each grade caps; the cap grade's own
-  // threshold is what this drive went past.
-  const limit = table?.[cap]
+  // A saved scan can use a custom profile. Only quote the cap it recorded.
+  const defect = normalizeGrade(device.defect_grade)
   const span = poweredOnSpan(hours)
   const hoursText =
     hours != null
       ? `Powered on ${formatCount(hours)} hours${span ? ` (${span})` : ""}`
       : "High power-on hours"
-  if (limit != null && driveClass) {
-    return `${hoursText} — ${driveClass} drives over ${formatCount(limit)} hours can't grade higher than ${cap}`
-  }
-  return `${hoursText} — too many hours to grade higher than ${cap}`
+  const detail =
+    defect && defect !== "UNGRADED" ? `Defect grade ${defect}. ` : ""
+  return `${detail}${hoursText}. Age cap ${cap}.`
 }
 
 function attributeSentence(

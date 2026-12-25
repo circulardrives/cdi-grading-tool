@@ -48,6 +48,7 @@ import {
   GradeChip,
   Note,
   Pill,
+  countByGrade,
   normalizeGrade,
   useBenchNames,
   useBenchScope,
@@ -216,15 +217,28 @@ export function DrivesPage() {
   }, [rows])
 
   const normalizedQuery = query.trim().toLowerCase()
-  const visible = useMemo(() => {
-    const filtered = benchRows.filter(
-      (row) =>
-        (!grade || row.grade === grade) &&
-        (!type || row.type === type) &&
-        (!normalizedQuery || matchesSearch(row, normalizedQuery))
-    )
-    return sortRows(filtered, sort)
-  }, [benchRows, grade, type, normalizedQuery, sort])
+  // Keep the other grade choices visible when one grade is selected.
+  const matching = useMemo(
+    () =>
+      benchRows.filter(
+        (row) =>
+          (!type || row.type === type) &&
+          (!normalizedQuery || matchesSearch(row, normalizedQuery))
+      ),
+    [benchRows, type, normalizedQuery]
+  )
+  const gradeCounts = useMemo(
+    () => countByGrade(matching.map((row) => row.device)),
+    [matching]
+  )
+  const visible = useMemo(
+    () =>
+      sortRows(
+        grade ? matching.filter((row) => row.grade === grade) : matching,
+        sort
+      ),
+    [matching, grade, sort]
+  )
 
   const typeCounts = useMemo(() => {
     const counts = new Map<DriveClass, number>()
@@ -490,6 +504,22 @@ export function DrivesPage() {
             ? `${visible.length} of ${rows.length} drives`
             : `${visible.length} drive${visible.length === 1 ? "" : "s"}`}
         </span>
+        {GRADE_ORDER.filter((letter) => gradeCounts[letter] > 0).map(
+          (letter) => (
+            <button
+              type="button"
+              key={letter}
+              aria-pressed={grade === letter}
+              aria-label={`${letter === "UNGRADED" ? "Ungraded" : `Grade ${letter}`}, ${gradeCounts[letter]} ${gradeCounts[letter] === 1 ? "drive" : "drives"}`}
+              className="inline-flex min-h-10 items-center rounded-full px-1 hover:bg-card focus-visible:ring-2 focus-visible:ring-ring aria-pressed:ring-2 aria-pressed:ring-primary"
+              onClick={() =>
+                setParam("grade", grade === letter ? null : letter)
+              }
+            >
+              <GradeChip grade={letter} label={gradeCounts[letter]} />
+            </button>
+          )
+        )}
         {typeCounts.map(([t, count]) => (
           <span key={t} className="contents">
             <span aria-hidden="true" className="text-muted-foreground">

@@ -2,7 +2,6 @@
  * Pure helpers for the Self-tests page: turning a bench's self-test status
  * and its saved scan into drive rows, and self-test results into plain words.
  */
-import { getReportCategory } from "@/lib/drive-labels"
 import type {
   DeviceRecord,
   SelfTestDeviceStatus,
@@ -21,12 +20,19 @@ export const SLOW_POLL_MS = 10_000
 /** Keep polling this long after a start (or a finish) for the log to catch up. */
 export const SETTLE_MS = 60_000
 
-const CONTROLLER = /^(\/dev\/nvme\d+)/
+const CONTROLLER = /^(\/dev\/nvme\d+)(?:n\d+)?$/
 
-/** "/dev/nvme3n1" → "/dev/nvme3"; null for anything that isn't NVMe. */
+/** "/dev/nvme3n1" → "/dev/nvme3"; SMART targets are whole disks only. */
 export function controllerOf(path: string | null | undefined): string | null {
+  if (path && /^\/dev\/sd[a-z]+$/.test(path)) return path
   const match = String(path ?? "").match(CONTROLLER)
   return match?.[1] ?? null
+}
+
+/** A bridge or controller can expose many disks at a single path. */
+export function selfTestTarget(device: DeviceRecord) {
+  if (device.transport && device.transport !== "sat") return null
+  return controllerOf(device.dut)
 }
 
 /** "/dev/nvme3" → "nvme3". */
@@ -36,7 +42,7 @@ export function slotOf(controller: string): string {
 
 /** Friendly drive name from the saved scan ("KIOXIA CM5", "Intel D7-P5520"). */
 export function driveTitle(device: DeviceRecord | null | undefined): string {
-  return device ? friendlyModel(device) : "NVMe drive"
+  return device ? friendlyModel(device) : "Drive"
 }
 
 function toBytes(device: DeviceRecord): number | null {
@@ -85,7 +91,7 @@ export type DriveRow = {
 
 export type BenchDrives = {
   rows: DriveRow[]
-  /** SATA/SAS drives in the saved scan (not testable yet). */
+  /** Unsupported paths in the saved scan. */
   otherDrives: number
   /** Rows without a serial (no saved scan for that drive yet). */
   unnamed: number
@@ -93,21 +99,28 @@ export type BenchDrives = {
 
 /**
  * Drive rows for one bench: the drives its self-test status lists, named from
- * its saved scan, plus NVMe drives the scan saw that the bench no longer lists.
+ * its saved scan, plus drives the scan saw that the bench no longer lists.
  */
 export function buildDriveRows(
   statusDevices: SelfTestDeviceStatus[] | null,
   scanDevices: DeviceRecord[]
 ): BenchDrives {
+  const unsafe = new Set<string>()
   const scanByController = new Map<string, DeviceRecord>()
   let otherDrives = 0
   for (const device of scanDevices) {
     const controller = controllerOf(device.dut)
-    if (controller && getReportCategory(device) === "NVMe SSD") {
+    if (controller) {
+      if (
+        !selfTestTarget(device) ||
+        (controller.startsWith("/dev/sd") && scanByController.has(controller))
+      ) {
+        unsafe.add(controller)
+      }
       if (!scanByController.has(controller)) {
         scanByController.set(controller, device)
       }
-    } else if (!controller) {
+    } else {
       otherDrives += 1
     }
   }
@@ -116,7 +129,7 @@ export function buildDriveRows(
   const seen = new Set<string>()
   for (const entry of statusDevices ?? []) {
     const controller = controllerOf(entry.device)
-    if (!controller || seen.has(controller)) {
+    if (!controller || controller !== entry.device || seen.has(controller)) {
       continue
     }
     seen.add(controller)
@@ -128,8 +141,9 @@ export function buildDriveRows(
       title: driveTitle(scanned),
       capacity: formatDriveCapacity(scanned),
       status: entry,
-      unavailable:
-        entry.supported === false
+      unavailable: unsafe.has(controller)
+        ? "Cannot identify a unique direct drive at this slot"
+        : entry.supported !== true
           ? "This drive doesn't support self-tests"
           : entry.error
             ? "Couldn't verify self-test status"

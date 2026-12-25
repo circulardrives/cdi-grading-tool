@@ -20,6 +20,8 @@
 from __future__ import annotations
 
 import collections
+import hashlib
+import json
 import os
 import threading
 import time
@@ -27,8 +29,6 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
-ALLOWED_REPORT_EXTENSIONS = {".html", ".pdf", ".csv"}
 
 from cdi_health.api.machines import resolve_data_dir
 from cdi_health.api.schemas import (
@@ -48,6 +48,8 @@ from cdi_health.classes.nvme_selftest import (
     wait_for_new_entry,
 )
 from cdi_health.classes.reporter import ReportGenerator, format_scan_time
+from cdi_health.classes.smart_selftest import SMART_DISK, SmartSelfTest
+from cdi_health.cli import __version__ as PACKAGE_VERSION
 from cdi_health.cli import (
     _filter_devices_by_path,
     check_prerequisites,
@@ -55,6 +57,8 @@ from cdi_health.cli import (
     scan_devices_real,
     scan_single_mock,
 )
+
+ALLOWED_REPORT_EXTENSIONS = {".html", ".pdf", ".csv"}
 
 DEFAULT_MOCK_DATA_ENV = "CDI_HEALTH_API_MOCK_DATA"
 # Fleet / report display name of this API process's own drives.
@@ -429,6 +433,11 @@ def run_scan(request: ScanRequest) -> dict[str, Any]:
 
     return {
         "scanned_at": utc_now().isoformat(),
+        "tool_version": PACKAGE_VERSION,
+        "thresholds_sha256": hashlib.sha256(
+            json.dumps(threshold_config.to_dict(), sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
+        "mock": bool(request.mock_data or request.mock_file),
         "grading_profile": threshold_config.grading_profile,
         "summary": summarize_devices(enriched),
         "devices": enriched,
@@ -460,8 +469,25 @@ def _supported_nvme_targets(device: str | None = None) -> list[dict[str, Any]]:
     return NVMeSelfTest.find_supported_devices()
 
 
+def _targets(device: str | None, *, discover_smart: bool = False) -> list[dict[str, Any]]:
+    if device and SMART_DISK.fullmatch(device):
+        disks = [device]
+        targets = []
+    else:
+        targets = _supported_nvme_targets(device)
+        disks = SmartSelfTest.discover() if not device and discover_smart else []
+    for path in disks:
+        handler = SmartSelfTest(path)
+        try:
+            supported = handler.is_supported()
+        except Exception:
+            supported = False
+        targets.append({"device": path, "supported": supported, "handler": handler if supported else None})
+    return targets
+
+
 def _serialize_selftest_entry(entry: dict[str, Any]) -> dict[str, Any]:
-    """Normalize one NVMe self-test log entry for API responses."""
+    """Normalize one device self-test log entry for API responses."""
     result_code = entry.get("result")
     type_code = entry.get("type")
     return {
@@ -473,8 +499,8 @@ def _serialize_selftest_entry(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _read_selftest_outcome(handler: NVMeSelfTest) -> dict[str, Any]:
-    """Get pass/fail state and detailed self-test log data from nvme self-test-log."""
+def _read_selftest_outcome(handler: NVMeSelfTest | SmartSelfTest) -> dict[str, Any]:
+    """Map hardware log entries to API result fields."""
     outcome: dict[str, Any] = {
         "passed": False,
         "failed": False,
@@ -502,9 +528,9 @@ def _read_selftest_outcome(handler: NVMeSelfTest) -> dict[str, Any]:
 
         if not valid_entries:
             if op_value in (1, 2):
-                outcome["logs_message"] = "Self-test in progress; NVMe Log Page 0x06 entries appear after completion."
+                outcome["logs_message"] = "Self-test in progress; Log entries appear after completion."
             else:
-                outcome["logs_message"] = "No completed self-test entries in NVMe Log Page 0x06."
+                outcome["logs_message"] = "No completed self-test entries in the device log."
             return outcome
 
         latest = valid_entries[0]
@@ -516,7 +542,7 @@ def _read_selftest_outcome(handler: NVMeSelfTest) -> dict[str, Any]:
 
         outcome["latest_result"] = _serialize_selftest_entry(latest)
     except Exception as exc:
-        outcome["logs_message"] = f"Could not read NVMe self-test log: {exc}"
+        outcome["logs_message"] = f"Could not read device self-test log: {exc}"
         return outcome
     return outcome
 
@@ -527,20 +553,19 @@ def run_selftest_start(
     on_started: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """
-    Start NVMe self-tests and optionally wait for completion.
+    Start device self-tests and optionally wait for completion.
 
     ``on_started`` is invoked once the start commands have been issued (before
     any ``wait`` polling) so callers can release the hardware lock early.
     """
-    _assert_nvme_device(request.device)
-    targets = _supported_nvme_targets(request.device)
+    targets = _targets(request.device)
     if not targets:
         if on_started is not None:
             on_started()
         return {"devices": [], "summary": {"total": 0, "started": 0, "completed": 0, "failed_to_start": 0}}
 
     results: list[dict[str, Any]] = []
-    handlers: dict[str, NVMeSelfTest] = {}
+    handlers: dict[str, NVMeSelfTest | SmartSelfTest] = {}
     baselines: dict[str, list | None] = {}
     expected_code = CODE_SHORT if request.test_type == "short" else CODE_EXTENDED
 
@@ -643,7 +668,7 @@ def run_selftest_start(
                 outcome = classify_result(latest.get("result")) if latest else "unknown"
                 if latest is None or outcome not in ("passed", "failed", "aborted"):
                     result["status"] = "result_unknown"
-                    result["error"] = "No confirmed new result for this test in Log Page 06h"
+                    result["error"] = "No confirmed new result for this test in the device log"
                     continue
                 result[outcome] = True
                 result["latest_result"] = _serialize_selftest_entry(latest)
@@ -678,10 +703,8 @@ def run_selftest_start(
 
 
 def get_selftest_status(device: str | None = None) -> dict[str, Any]:
-    """Return current self-test status for one or all NVMe devices."""
-    if device is not None:
-        _assert_nvme_device(device)
-    targets = _supported_nvme_targets(device)
+    """Return current self-test status for one or all supported devices."""
+    targets = _targets(device, discover_smart=True)
     statuses = []
 
     for target in targets:
@@ -705,7 +728,7 @@ def get_selftest_status(device: str | None = None) -> dict[str, Any]:
 
         if not supported or handler is None:
             if not supported:
-                status_entry["logs_message"] = "Device does not support NVMe self-test."
+                status_entry["logs_message"] = "No supported self-test log available."
             statuses.append(status_entry)
             continue
 
@@ -729,12 +752,14 @@ def get_selftest_status(device: str | None = None) -> dict[str, Any]:
 
 
 def abort_selftest(device: str) -> dict[str, Any]:
-    """Abort active self-test on a specific NVMe device."""
-    _assert_nvme_device(device)
-
-    handler = NVMeSelfTest(device)
+    """Abort active self-test on a specific device."""
+    if SMART_DISK.fullmatch(device):
+        handler = SmartSelfTest(device)
+    else:
+        _assert_nvme_device(device)
+        handler = NVMeSelfTest(device)
     if not handler.is_supported():
-        raise RuntimeError(f"Device {device} does not support NVMe self-test")
+        raise RuntimeError(f"Device {device} does not support device self-test")
 
     cmd = handler.abort()
     if cmd.return_code != 0:

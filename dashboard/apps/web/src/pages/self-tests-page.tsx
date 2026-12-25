@@ -210,6 +210,14 @@ function BenchSelfTests({
 
   // ?serial=<sn> preselects that drive once its row shows up.
   const preselected = useRef(false)
+  const generation = useRef(queue.generation)
+  useEffect(() => {
+    if (generation.current !== queue.generation) {
+      generation.current = queue.generation
+      preselected.current = true
+      setSelected(new Set())
+    }
+  }, [queue.generation])
   useEffect(() => {
     if (
       preselected.current ||
@@ -220,17 +228,17 @@ function BenchSelfTests({
       return
     }
     preselected.current = true
-    const row = rows.find(
+    const matches = rows.filter(
       (candidate) =>
         candidate.serial === preselectSerial && !candidate.unavailable
     )
-    if (row) {
-      setSelected(new Set([row.device]))
+    if (matches.length === 1) {
+      setSelected(new Set([matches[0].device]))
     }
   }, [rows, preselectSerial, scanLoading])
 
   const stale = statusDevices ? hasStaleSelfTestApi(statusDevices) : false
-  // The saved scan has NVMe drives but the bench lists none for self-tests.
+  // The saved scan has drives but the bench lists none for self-tests.
   const seesNone = !error && statusDevices?.length === 0 && rows.length > 0
   const showEmpty = !loading && !error && rows.length === 0
   const showList = loading || rows.length > 0
@@ -261,8 +269,8 @@ function BenchSelfTests({
 
       {seesNone ? (
         <Note tone="warn">
-          {machineId ? name : "This bench"} doesn't see any NVMe drives to test
-          right now. Check the drives are seated and the NVMe tools are
+          {machineId ? name : "This bench"} doesn't see any drives to test right
+          now. Check the drives are seated and smartctl or nvme-cli are
           installed there, then scan again.
         </Note>
       ) : null}
@@ -270,8 +278,8 @@ function BenchSelfTests({
       {showEmpty ? (
         <EmptyState
           icon={<ActivityIcon />}
-          title={`No NVMe drives on ${name}`}
-          description="Plug NVMe drives in, then scan the bench. Self-tests run on NVMe drives for now."
+          title={`No supported drives on ${name}`}
+          description="Connect NVMe, SATA or SAS drives and scan the bench."
         />
       ) : null}
 
@@ -301,11 +309,10 @@ function BenchSelfTests({
       <RecentResults rows={rows} />
 
       <p className="text-[15px] text-muted-foreground">
-        NVMe drives only for now.
-        {otherDrives > 0
-          ? ` ${otherDrives === 1 ? "1 SATA or SAS drive" : `${otherDrives} SATA and SAS drives`} on ${name} ${otherDrives === 1 ? "isn't" : "aren't"} listed.`
-          : ""}{" "}
-        SATA and SAS self-tests are planned.
+        Short and extended tests are available on supported NVMe, SATA and SAS
+        drives.
+        {otherDrives > 0 &&
+          ` Unsupported device paths skipped: ${otherDrives}.`}
       </p>
     </>
   )
