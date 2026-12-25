@@ -25,7 +25,7 @@ Supports **ATA/SATA**, **NVMe**, and **SCSI/SAS** on Linux with `smartctl`, `nvm
 | **HDD grading** | The default `abcdf` profile grades SATA and SAS defects in bands. The `binary` profile uses the configurable HDD deduction curve and failure thresholds. |
 | **NVMe**          | Health from log **02h**; critical warning, media/data-integrity errors, failed self-tests, percentage used, and spare threshold feed scoring. Optional **OCP** log **C0h** is extended telemetry                                                                              |
 | **Reports**       | **HTML** (tabbed by drive class, serial-keyed rows) and **PDF**; **CSV** (`report --format csv`) with the same advanced columns for Excel/sorting; NVMe **Advanced** view splits **health log 02h** into numeric columns plus optional full JSON and **OCP on NVMe tab only** |
-| **CLI**           | `scan`, `report`, `selftest` (NVMe); YAML thresholds, mock data for CI                                                                                                                                                                                               |
+| **CLI**           | `scan`, `report`, `selftest` (NVMe, direct ATA/SAS), `verify`; YAML thresholds, mock data for CI                                                                                                                                                                                               |
 | **API**           | Optional FastAPI backend for technician dashboards (`cdi-health-api`)                                                                                                                                                                                                         |
 | **Dashboard**     | Vite + React technician console; run via **Docker Compose**, published **GHCR** images on release, or local **bun** dev                                                                                                                                                        |
 
@@ -253,7 +253,7 @@ Reports group drives by **SATA HDD**, **SAS HDD**, **SATA SSD**, **SAS SSD**, **
 | --------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `cdi-health scan`     | Table / JSON / CSV / YAML; `--device`, `--details` / `--no-details`, `--ignore-`*, `--mock-data`, `--config` |
 | `cdi-health report`   | `--format html`, `pdf`, or `csv`; `--output-file`; same discovery flags as scan                              |
-| `cdi-health selftest` | NVMe short/extended tests, `--status`, `--wait`, `--abort`                                                   |
+| `cdi-health selftest` | NVMe and explicit ATA/SAS short/extended tests, `--status`, `--wait`, `--abort`                                                   |
 
 
 Full options: `cdi-health --help` and `cdi-health <command> --help`.
@@ -268,7 +268,11 @@ Full options: `cdi-health --help` and `cdi-health <command> --help`.
   --mock-data / --mock-file   development & CI without hardware
 ```
 
-### Self-test (NVMe)
+### Technician workflows
+
+[Set up inventory, automation, named users and signed certificates](docs/TECHNICIAN_WORKFLOWS.md). Back up the data directory before the first startup. The API imports legacy scan history into SQLite. Try `cdi-health report --from scan.json --format html` to render a recorded scan offline. Use `scan --fail-on any` for batch automation.
+
+### Self-test (NVMe, ATA and SAS)
 
 Short tests are default; extended tests can run a long time. Requires `nvme` in `PATH`.
 
@@ -276,6 +280,8 @@ Short tests are default; extended tests can run a long time. Requires `nvme` in 
 sudo cdi-health selftest --device /dev/nvme0 --status
 sudo cdi-health selftest --wait
 ```
+
+For ATA/SAS use a specific whole disk such as `cdi-health selftest --device /dev/sdb --status`. Omitting the path when starting a test still selects NVMe controllers only.
 
 **Self-tests use live drives.** Running `selftest` again starts tests on idle controllers, including drives with completed tests. Use `selftest --device /dev/nvme0 --status` to inspect history. A failed, aborted or unconfirmed test makes `--wait` exit 1. Mock flags and protocol filters are rejected. Dashboard Demo mode disables live self-test controls, and a server configured with mock data blocks self-test requests.
 
@@ -296,7 +302,7 @@ Optional: `--api-token …` and header `X-API-Token`. Endpoints include `/api/v1
 
 ## Technician dashboard
 
-Browser-based **grading console** for bench technicians: **Fleet Status**, **Hosts**, **Discover**, **Scan**, **Drive Health**, **Health Reports**, and **NVMe Self-Test**. Source lives in `dashboard/` (Vite + React + shadcn/ui monorepo, managed with **bun**).
+Browser-based **grading console** for bench technicians: **Fleet Status**, **Hosts**, **Discover**, **Scan**, **Drive Health**, **Health Reports**, **Inventory**, and **Self-tests**. Source lives in `dashboard/` (Vite + React + shadcn/ui monorepo, managed with **Bun 1.5.0**).
 
 The dashboard is **separate from the `.deb` package**. Install `.deb` on grading benches; run the UI via **Docker/GHCR `latest`** on a technician laptop.
 
