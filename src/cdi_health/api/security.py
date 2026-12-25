@@ -28,6 +28,8 @@ from typing import Literal
 
 from fastapi import Header, HTTPException, Request, status
 
+from cdi_health.api.operators import USERS_ENV, authorize, identify, load_users
+
 ALLOW_NON_ROOT_ENV = "CDI_HEALTH_API_ALLOW_NON_ROOT"
 API_TOKEN_ENV = "CDI_HEALTH_API_TOKEN"
 BIND_HOST_ENV = "CDI_HEALTH_API_BIND_HOST"
@@ -80,7 +82,7 @@ PLACEHOLDER_API_TOKENS = frozenset({"replace-with-strong-token"})
 
 def api_token_is_enabled() -> bool:
     """Return True when an API token is configured and enforced."""
-    return get_configured_api_token() is not None
+    return USERS_ENV in os.environ or get_configured_api_token() is not None
 
 
 def get_configured_api_token() -> str | None:
@@ -157,6 +159,11 @@ def assert_token_required_for_bind(host: str) -> None:
     Non-loopback binds (0.0.0.0, LAN IPs, hostnames) expose drive-control
     endpoints on the network and must require authentication.
     """
+    if USERS_ENV in os.environ:
+        load_users()
+        if no_auth_mode():
+            raise RuntimeError("Named users cannot be combined with no-auth mode")
+        return
     if is_loopback_host(host):
         return
     if no_auth_mode():
@@ -177,12 +184,18 @@ def assert_token_required_for_bind(host: str) -> None:
     )
 
 
-def verify_api_token(x_api_token: str | None = Header(default=None, alias="X-API-Token")) -> None:
+def verify_api_token(request: Request, x_api_token: str | None = Header(default=None, alias="X-API-Token")) -> None:
     """
     Header-based API token check for dashboard/backend traffic.
 
     When no token is configured (loopback-only deployments), this is a no-op.
     """
+    if request.app.state.runtime.users:
+        user = identify(request, x_api_token)
+        if not user:
+            raise HTTPException(401, "Invalid API token")
+        authorize(request, user)
+        return
     expected = get_configured_api_token()
     if not expected:
         return
@@ -195,6 +208,7 @@ def verify_api_token(x_api_token: str | None = Header(default=None, alias="X-API
 
 
 def optional_api_token(
+    request: Request,
     x_api_token: str | None = Header(default=None, alias="X-API-Token"),
 ) -> bool:
     """
@@ -203,6 +217,8 @@ def optional_api_token(
     Does not raise when the token is missing; used by /health to decide
     whether to return the full diagnostic payload.
     """
+    if request.app.state.runtime.users:
+        return identify(request, x_api_token) is not None
     expected = get_configured_api_token()
     if not expected:
         return True

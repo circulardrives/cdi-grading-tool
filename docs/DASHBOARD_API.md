@@ -3,18 +3,19 @@
 ## Runtime Model
 
 - Backend runs locally on the same host that has attached drives.
-- One dashboard can also drive a fleet: registered machines with an `address` are other benches running their own `cdi-health-api`; scans and NVMe self-tests for them are forwarded over the LAN, and reports can be built from their saved scans (see [Remote Hosts](#remote-hosts) and [Reports](#reports)).
+- One dashboard can also drive a fleet: registered machines with an `address` are other benches running their own `cdi-health-api`; scans and self-tests for them are forwarded over the LAN, and reports can be built from their saved scans (see [Remote Hosts](#remote-hosts) and [Reports](#reports)).
 - Backend binds to `127.0.0.1` by default and is not intended for public hosting.
 - Backend process runs as root for real device access (`smartctl`, `nvme`, `sg3-utils`).
 - Static token auth via `CDI_HEALTH_API_TOKEN` (or `--api-token`) is **required** whenever `--host` is not loopback, unless lab mode (`--no-auth` / `CDI_HEALTH_API_NO_AUTH=1`) is on; the process fails fast at startup otherwise.
-- Host registry, scan snapshots, and generated reports persist under a configurable data directory (default: `./.cdi-health`, env `CDI_HEALTH_DATA_DIR`, or `--data-dir`). Reports are constrained to `{data_dir}/reports/`. Scan history is stored as one JSON file per scan under `{data_dir}/scan-history/`.
+- Host registry, scan snapshots, and generated reports persist under a configurable data directory (default: `./.cdi-health`, env `CDI_HEALTH_DATA_DIR`, or `--data-dir`). Reports are constrained to `{data_dir}/reports/`. Scan history and inventory share `{data_dir}/scan-history/history.sqlite3`.
 
 ## Components
 
 - `cdi_health.api.app`: FastAPI app and HTTP routes.
 - `cdi_health.api.services`: Scan, self-test, and report service layer.
 - `cdi_health.api.machines`: JSON-backed fleet host registry and scan association.
-- `cdi_health.api.history`: Append-only scan history (one JSON snapshot per successful scan).
+- `cdi_health.api.history`: Versioned SQLite storage for successful scan snapshots and their serial index.
+- `cdi_health.api.inventory` provides timelines, workflow updates, CSV exports and fleet analytics.
 - `cdi_health.api.reports_index`: Persisted index of generated reports (`{data_dir}/reports/index.json`).
 - `cdi_health.api.discovery`: LAN subnet scanning and CDI Health API probing.
 - `cdi_health.api.remote`: Stdlib HTTP client that forwards scans, self-tests, jobs, and health checks to remote benches.
@@ -55,15 +56,13 @@
 
 ### Self-test status payload
 
-`GET /api/v1/selftests/status` returns one row per NVMe controller with live
-progress and the latest entries from the NVMe device self-test log (Log Page
-0x06 via `nvme self-test-log`).
+`GET /api/v1/selftests/status` lists NVMe controllers and whole `/dev/sdX` disks. NVMe uses Log Page 0x06. ATA and SAS use SMART logs with normalized outcome codes. A test start without an explicit device still selects only NVMe controllers. See [technician workflows](TECHNICIAN_WORKFLOWS.md) for signed certificates, event streaming and operator access.
 
 Each device object includes:
 
 | Field | Description |
 | ----- | ----------- |
-| `device` | Controller path, e.g. `/dev/nvme0` |
+| `device` | Controller or whole disk, e.g. `/dev/nvme0` or `/dev/sdb` |
 | `supported` | Whether the controller reports self-test support |
 | `status` | Human-readable current status string |
 | `in_progress` | Whether a self-test is currently running |
@@ -237,9 +236,46 @@ Aggregates every registered machine **with an address**, plus this API's own lat
 
 ## Scan History
 
-Successful scans (via `POST /api/v1/scan` or a refreshing `GET /api/v1/devices`) are also written under `{data_dir}/scan-history/` as one JSON file per scan (`YYYYMMDD-HHMMSS-<8hex>.json`). Each file stores the full device snapshot plus `grading_profile`, summary counts (including `ungraded`), and grade tallies (UNGRADED drives tally under `"UNGRADED"`, never `"F"`). Entries written before this field existed read back with `ungraded: 0`. The dashboard **History** page lists these entries and opens a read-only drive table for any past scan.
+Each successful scan saves its full JSON snapshot, a summary and an indexed row per drive in one SQLite transaction. The history list reads summaries alone and orders them by scan time in UTC. Fetching a snapshot returns its original measurements and grading decision. The database has a schema version in `PRAGMA user_version` and refuses to open newer versions.
 
-Per-drive longitudinal timelines (metric deltas across scans for one serial) are deferred to a follow-up.
+**Before upgrading**, stop the API and back up its data directory. The first startup imports valid legacy `YYYYMMDD-HHMMSS-<8hex>.json` snapshots under `scan-history`. The API logs malformed entries, skips symlinks and keeps the originals for rollback. Later restarts read SQLite only. Keep the whole directory together. Restore a stopped backup to roll back. Older versions cannot read scans created after migration. See [history QA](QA-history.md) for checks.
+
+**Retention is unlimited by default.** Set `CDI_HEALTH_HISTORY_MAX_SCANS` to a positive integer to enforce a cap per bench, separately for mock and live scans. Each new scan keeps itself and the most recent remaining scans up to the cap. Startup alone never prunes snapshots. Set the variable to `0` or unset it to disable pruning. Back up the directory and export workflow records before opting in. Pruning has the same effects as deleting scans manually.
+
+Deleting a scan removes its indexed readings and its legacy JSON file, if present. Deleting the last observation of a serial and model also removes its workflow metadata in that mode. Clearing history deletes both live and mock inventory, all scan snapshots and legacy scan files. Export inventory first if those notes are needed. The machine registry and generated report files are independent.
+
+## Inventory
+
+All inventory routes use normal API authentication and default to live data. Pass `mock=true` as a query parameter for reads or as a JSON field for edits to use the separate mock inventory.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/v1/inventory` | Latest result per usable serial across benches. Search `q` matches text in serials, models, asset tags, locations and operators. Filter by `workflow` and `disposition`. |
+| `GET /api/v1/inventory/timeline?serial=ABC123` | Exact, case-sensitive serial match. Newest observations first. Use `scan_id` to fetch the original scan. Missing measurements are null. Workflow fields reflect the current record. |
+| `GET /api/v1/inventory/export` | Download all matching inventory rows as CSV with the same filters. Formula-leading cells are escaped for spreadsheets. |
+| `GET /api/v1/inventory/analytics` | Grade distribution, primary failure reasons, counts by model and vendor, daily totals and failures by UTC date. Counts include retests and drives without usable serials. |
+| `PATCH /api/v1/inventory` | Apply one atomic edit to 1–200 distinct serials. An unknown serial returns 404. A duplicate, conflicting serial or an assigned asset tag returns 409. No partial edits are saved. |
+
+Both list and timeline support `limit` (default 100, maximum 500) and `offset` (default 0). Serials missing from telemetry or reported as placeholders stay in scan history only. Duplicate serials within a scan, flagged duplicates and conflicting models across retained observations are marked `ambiguous`. Their workflow metadata is hidden and edits are disabled until the identity is resolved.
+
+An example edit puts a pair of drives on hold for review.
+
+```json
+{
+  "serials": ["ABC123", "XYZ456"],
+  "operator": "Lee",
+  "workflow": "review",
+  "disposition": "hold",
+  "location": "Rack 1",
+  "note": "Check wear after the long test"
+}
+```
+
+Allowed workflow states are `intake`, `testing`, `review`, `certified`, `parts-only` and `recycle`. Dispositions are `resale`, `redeploy`, `recycle`, `destroy` and `hold`. An edit changes records only. Marking a drive for destruction never erases it. Technician decisions leave the scan grade and certification unchanged. Named accounts override the submitted operator. Set a unique `asset_tag` on one serial at a time. Omit unchanged fields and pass null to clear a field.
+
+## Offline scan reports
+
+To render a saved `cdi-health scan -o json` array or an API history response without touching drives, run `cdi-health report --from scan.json --format html --output-file report.html`. CSV and PDF use the same saved grades. Raw SMART data and empty inputs are rejected. Remove filtering, grading and mock options when using `--from`.
 
 ## LAN Discovery
 

@@ -17,7 +17,7 @@
 # limitations under the License.
 #
 
-"""Unit tests for ScanHistoryStore (JSON file persistence)."""
+"""Unit tests for ScanHistoryStore (SQLite persistence)."""
 
 from __future__ import annotations
 
@@ -47,14 +47,15 @@ def test_record_and_list_scans(tmp_path: Path) -> None:
     )
 
     assert first["id"]
-    assert (tmp_path / "scan-history" / f"{first['id']}.json").is_file()
+    assert (tmp_path / "scan-history" / "history.sqlite3").is_file()
+    assert ScanHistoryStore(tmp_path).get_scan(first["id"]) == first
     assert first["grades"] == {"A": 1, "C": 1}
     assert first["mock"] is True
     assert second["machine_id"] == "host-1"
 
     listed = store.list_scans()
     assert len(listed) == 2
-    # Newest first by filename timestamp prefix.
+    # Newest first by scan timestamp.
     assert listed[0]["id"] == second["id"]
     assert "devices" not in listed[0]
 

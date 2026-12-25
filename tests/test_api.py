@@ -410,10 +410,10 @@ def test_api_selftest_status_includes_result_details(live_api_client: TestClient
             assert "test_type" in device["latest_result"]
 
 
-def test_api_selftest_abort_requires_nvme_path(api_client: TestClient) -> None:
+def test_api_selftest_abort_requires_whole_disk(api_client: TestClient) -> None:
     response = api_client.post(
         "/api/v1/selftests/abort",
-        json={"device": "/dev/sda"},
+        json={"device": "/dev/sda1"},
     )
     assert response.status_code == 422
 
@@ -563,7 +563,7 @@ def test_api_scan_history_persists_and_lists(api_client: TestClient) -> None:
 
     history_dir = Path(os.environ["CDI_HEALTH_DATA_DIR"]) / "scan-history"
     assert history_dir.is_dir()
-    assert any(history_dir.glob("*.json"))
+    assert (history_dir / "history.sqlite3").is_file()
 
     deleted = api_client.delete(f"/api/v1/history/{entry['id']}")
     assert deleted.status_code == 200

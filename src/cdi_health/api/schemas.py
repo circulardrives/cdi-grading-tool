@@ -27,6 +27,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 # Strict NVMe controller/namespace paths only (no whitespace or extra tokens).
+from cdi_health.classes.smart_selftest import SMART_DISK
+
 NVME_DEVICE_PATTERN = re.compile(r"^/dev/nvme[0-9]+(n[0-9]+)?$")
 # Block-device style paths for scan/report filters (no shell metacharacters).
 BLOCK_DEVICE_PATTERN = re.compile(r"^/dev/[a-zA-Z0-9][a-zA-Z0-9._+/-]*$")
@@ -62,17 +64,17 @@ def _validate_optional_block_device(value: str | None) -> str | None:
     return value
 
 
-def _validate_optional_nvme_device(value: str | None) -> str | None:
+def _validate_optional_test_device(value: str | None) -> str | None:
     if value is None:
         return None
-    if not NVME_DEVICE_PATTERN.fullmatch(value):
-        raise ValueError("device must match /dev/nvmeN or /dev/nvmeNnN")
+    if not (NVME_DEVICE_PATTERN.fullmatch(value) or SMART_DISK.fullmatch(value)):
+        raise ValueError("device must be a whole NVMe or /dev/sdX disk")
     return value
 
 
-def _validate_required_nvme_device(value: str) -> str:
-    if not NVME_DEVICE_PATTERN.fullmatch(value):
-        raise ValueError("device must match /dev/nvmeN or /dev/nvmeNnN")
+def _validate_required_test_device(value: str) -> str:
+    if not (NVME_DEVICE_PATTERN.fullmatch(value) or SMART_DISK.fullmatch(value)):
+        raise ValueError("device must be a whole NVMe or /dev/sdX disk")
     return value
 
 
@@ -115,6 +117,9 @@ class ScanSummary(BaseModel):
 
 
 class ScanResponse(BaseModel):
+    thresholds_sha256: str | None = None
+    tool_version: str | None = None
+    mock: bool = False
     scanned_at: datetime
     grading_profile: GradingProfile | None = None
     summary: ScanSummary
@@ -235,7 +240,7 @@ class SelfTestStartRequest(BaseModel):
 
     device: str | None = Field(
         default=None,
-        description="Single NVMe controller path, e.g. /dev/nvme0. If omitted, run on all supported devices.",
+        description="One NVMe or SMART disk. Omitting this selects supported NVMe devices only.",
     )
     test_type: Literal["short", "extended"] = "short"
     wait: bool = False
@@ -249,7 +254,7 @@ class SelfTestStartRequest(BaseModel):
     @field_validator("device")
     @classmethod
     def validate_device(cls, value: str | None) -> str | None:
-        return _validate_optional_nvme_device(value)
+        return _validate_optional_test_device(value)
 
 
 class SelfTestAbortRequest(BaseModel):
@@ -264,7 +269,7 @@ class SelfTestAbortRequest(BaseModel):
     @field_validator("device")
     @classmethod
     def validate_device(cls, value: str) -> str:
-        return _validate_required_nvme_device(value)
+        return _validate_required_test_device(value)
 
 
 class HealthResponse(BaseModel):

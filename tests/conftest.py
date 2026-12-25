@@ -134,4 +134,5 @@ def live_api_client(api_client, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.delenv(services.DEFAULT_MOCK_DATA_ENV, raising=False)
     monkeypatch.setattr(services, "_supported_nvme_targets", lambda device=None: [])
+    monkeypatch.setattr(services.SmartSelfTest, "discover", lambda: [])
     return api_client
