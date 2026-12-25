@@ -24,7 +24,7 @@ Supports **ATA/SATA**, **NVMe**, and **SCSI/SAS** on Linux with `smartctl`, `nvm
 | **Health spec**   | Main repository spec: [docs/CDI_HEALTH_SPEC.md](docs/CDI_HEALTH_SPEC.md), including hard fail-gates, thresholds, telemetry-only fields, and openSeaChest workflow guidance                                                                                                    |
 | **HDD grading** | The default `abcdf` profile grades SATA and SAS defects in bands. The `binary` profile uses the configurable HDD deduction curve and failure thresholds. |
 | **NVMe**          | Health from log **02h**; critical warning, media/data-integrity errors, failed self-tests, percentage used, and spare threshold feed scoring. Optional **OCP** log **C0h** is extended telemetry                                                                              |
-| **Reports**       | **HTML** (tabbed by drive class, serial-keyed rows) and **PDF**; **CSV** (`report --format csv`) with the same advanced columns for Excel/sorting; NVMe **Advanced** view splits **health log 02h** into numeric columns plus optional full JSON and **OCP on NVMe tab only** |
+| **Reports**       | **HTML** (offline search, grade filters and drive evidence) and **PDF**; **CSV** (`report --format csv`) with the same advanced columns for Excel/sorting; NVMe **Advanced** view splits **health log 02h** into numeric columns plus optional full JSON and **OCP on NVMe only** |
 | **CLI**           | `scan`, `report`, `selftest` (NVMe, direct ATA/SAS), `verify`; YAML thresholds, mock data for CI                                                                                                                                                                                               |
 | **API**           | Optional FastAPI backend for technician dashboards (`cdi-health-api`)                                                                                                                                                                                                         |
 | **Dashboard**     | Vite + React technician console; run via **Docker Compose**, published **GHCR** images on release, or local **bun** dev                                                                                                                                                        |
@@ -242,7 +242,9 @@ cdi-health report --format csv --output-file report.csv --mock-data src/cdi_heal
 
 **CSV** is UTF-8 with BOM (Excel-friendly). The first column is **Report category**; headers are the **union** of all advanced columns (NVMe health-log fields appear as their own sortable columns). Cells are empty where a column does not apply to that drive category.
 
-Reports group drives by **SATA HDD**, **SAS HDD**, **SATA SSD**, **SAS SSD**, **NVMe SSD**; rows use **serial number** (no `/dev/` in the main tables). **Simple** view shows score and deductions; **Advanced** adds columns including **SMART attributes (full JSON)**. The **OCP SMART log** column appears **only** on the **NVMe SSD** tab.
+**HTML** opens as a single offline file with embedded fonts, styles and scripts. It shows all drives by default. Select a grade to filter the table, search by serial, model or host, or choose a drive type when several are present. **Evidence** shows the recorded grade details and deductions. **Advanced** adds SMART attributes and NVMe log viewers. **Print all** includes the full drive list and evidence even when filters are active.
+
+The export preserves the results at generation time. Generate a new file to include a later scan. To refresh the packaged dashboard theme and fonts after a design change, install the dashboard dependencies and run `python scripts/sync_report_assets.py` from the repository root.
 
 ---
 

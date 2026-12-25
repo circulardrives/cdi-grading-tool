@@ -51,6 +51,13 @@ bun run build
 - **#197** — Confirm required CI succeeds only when every dependency succeeds. Exercise the check locally with simulated failure, cancellation and skip results. Inspect Actions annotations. On the PR verify Debian installation on all three images, API health, dashboard container build, and absence of publication jobs. No release tag is needed.
 - **#199** — Compare #47 with the binary and abcdf tests, #116 with graduated SCSI tests, #146 with serial search and timeline, #149 with saved-report CLI and API checks, and #48 with signature and report tests. Record remaining gaps before closing tickets. Keep the two ATA wear cases separate until their policy is settled.
 
+## Overview, Drives and standalone reports
+
+1. Load a saved scan with A and B drives, including a drive with defect grade A and age cap B. Check the final grade and serial on Overview, Drives and the HTML report. Confirm the review filter includes the capped drive and the default table includes both grades.
+2. Select a bench, search by model and change drive type. Confirm the clickable grade totals match the results for that scope. Toggle a grade twice to restore the full selection.
+3. Generate an NVMe-only report, then one with multiple drive types and repeated serials on different benches. Open each file offline. Verify grade filters, search, empty results, reset, dark mode, per-drive evidence, advanced fields and available JSON logs.
+4. With a filter applied, check print preview for every drive and its evidence. Confirm the PDF uses the same summary and stays within the page. Open the HTML with scripts disabled and confirm the grade table and evidence remain readable.
+
 ## Exit criteria
 
 Require green CI, readable package artifacts and a successful migration and restore on a staging copy. Record physical test results, PDF rendering, barcode and printer output, and receiver integration separately. Stop rollout on silent device loss, false passes, signing of demo inputs, lost edits, unauthorized operations or exposure of credentials. Keep unverified hardware combinations explicit in release notes.

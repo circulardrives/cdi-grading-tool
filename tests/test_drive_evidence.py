@@ -285,6 +285,7 @@ def test_report_assets_embedded_offline(tmp_path):
     ReportGenerator().generate_html([{"transport_protocol": "SCSI", "smart_status": True}], str(path))
     html = path.read_text()
     assert "@import" not in html and "<script src=" not in html
-    assert "document.currentScript.dataset.defaultTab" in html
-    assert "<script data-default-tab=" in html
+    assert "<script>" in html and 'query.addEventListener("input", filter)' in html
+    assert "data-default-tab" not in html
+    assert "data:font/woff2;base64," in html
     assert ".evidence-card {" in html

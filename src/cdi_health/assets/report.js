@@ -1,90 +1,100 @@
-(function() {
-  function setView(mode) {
-    if (mode !== "simple" && mode !== "advanced") mode = "simple";
-    document.body.setAttribute("data-view", mode);
-    document.querySelectorAll(".mode-btn").forEach(function(b) {
-      b.classList.toggle("active", b.getAttribute("data-view") === mode);
-    });
-    try { localStorage.setItem("cdi-report-view", mode); } catch (e) {}
+(() => {
+  const query = document.querySelector("#query");
+  const category = document.querySelector("#category");
+  const reset = document.querySelector("#reset");
+  const grades = document.querySelectorAll("[data-filter]");
+  const modes = document.querySelectorAll("button[data-view]");
+  const dialog = document.querySelector("#cdi-json-modal");
+  const content = dialog.querySelector(".dialog-body");
+  let grade = "";
+
+  function show(title, node) {
+    dialog.querySelector("h2").textContent = title;
+    content.replaceChildren(node);
+    dialog.showModal();
+    content.scrollTop = 0;
   }
 
-  document.querySelectorAll(".mode-btn").forEach(function(btn) {
-    btn.addEventListener("click", function() {
-      setView(btn.getAttribute("data-view"));
+  // Rows, evidence and advanced metrics are rendered in the same order.
+  // A serial can be missing or repeated, including across different benches.
+  const groups = Array.from(document.querySelectorAll(".tab-panel"), panel => {
+    const advanced = panel.querySelectorAll(".device-table--wide tbody tr");
+    const cards = panel.querySelectorAll(".evidence-card");
+    const rows = Array.from(panel.querySelectorAll("[data-grade]"), (row, index) => {
+      row.querySelector(".evidence").addEventListener("click", () => {
+        show("Drive evidence", cards[index].cloneNode(true));
+      });
+      const fields = Array.from(row.cells)
+        .filter(cell => cell.matches(".col-serial, .host, .model"))
+        .map(cell => cell.textContent.toLowerCase());
+      return { row, metrics: advanced[index], fields };
     });
+    return { panel, rows };
   });
 
-  try {
-    var savedView = localStorage.getItem("cdi-report-view");
-    if (savedView === "simple" || savedView === "advanced") setView(savedView);
-  } catch (e) {}
-
-  var tabs = document.querySelectorAll(".nav-tabs .tab-btn");
-  var panels = document.querySelectorAll(".tab-panel");
-
-  function show(slug) {
-    tabs.forEach(function(t) {
-      t.classList.toggle("active", t.getAttribute("data-tab") === slug);
-    });
-    panels.forEach(function(p) {
-      p.classList.toggle("active", p.getAttribute("data-panel") === slug);
-    });
-    try { localStorage.setItem("cdi-report-tab", slug); } catch (e) {}
+  function filter() {
+    const term = query.value.trim().toLowerCase();
+    let total = 0;
+    for (const { panel, rows } of groups) {
+      const include = !category?.value || category.value === panel.dataset.panel;
+      let visible = 0;
+      for (const { row, metrics, fields } of rows) {
+        const match = include && (!grade || row.dataset.grade === grade)
+          && fields.some(field => field.includes(term));
+        row.classList.toggle("filtered", !match);
+        metrics.classList.toggle("filtered", !match);
+        if (match) visible++;
+      }
+      panel.classList.toggle("filtered", !visible);
+      total += visible;
+    }
+    grades.forEach(button => button.setAttribute("aria-pressed", button.dataset.filter === grade));
+    document.querySelector("#result-count").textContent = total;
+    document.querySelector("#empty").hidden = total > 0;
+    reset.hidden = !(grade || term || category?.value);
   }
 
-  tabs.forEach(function(btn) {
-    btn.addEventListener("click", function(e) {
-      e.preventDefault();
-      show(btn.getAttribute("data-tab"));
-    });
+  query.addEventListener("input", filter);
+  category?.addEventListener("change", filter);
+  grades.forEach(button => button.addEventListener("click", () => {
+    grade = grade === button.dataset.filter ? "" : button.dataset.filter;
+    filter();
+  }));
+  reset.addEventListener("click", () => {
+    query.value = grade = "";
+    if (category) category.value = "";
+    filter();
+    query.focus();
   });
+  modes.forEach(button => button.addEventListener("click", () => {
+    document.body.dataset.view = button.dataset.view;
+    modes.forEach(mode => mode.setAttribute("aria-pressed", mode === button));
+  }));
 
-  var defaultTab = document.currentScript.dataset.defaultTab;
-  var initial = defaultTab;
-  try {
-    var savedTab = localStorage.getItem("cdi-report-tab");
-    if (savedTab) initial = savedTab;
-  } catch (e) {}
-
-  if (!Array.from(panels).some(function(panel) { return panel.dataset.panel === initial; })) {
-    initial = defaultTab;
+  document.addEventListener("click", function cdiJsonModal(event) {
+    const button = event.target.closest(".btn-json-log");
+    if (!button) return;
+    const data = document.getElementById(button.dataset.jsonId);
+    if (!data) return;
+    const pre = document.createElement("pre");
+    try {
+      pre.textContent = JSON.stringify(JSON.parse(data.textContent), null, 2);
+    } catch {
+      pre.textContent = data.textContent;
+    }
+    show(button.dataset.title || "Log", pre);
+  });
+  dialog.addEventListener("click", event => {
+    if (event.target === dialog) dialog.close();
+  });
+  const theme = document.querySelector("#theme");
+  function setDark(dark) {
+    document.documentElement.classList.toggle("dark", dark);
+    theme.setAttribute("aria-pressed", dark);
   }
-
-  show(initial);
-
-  (function cdiJsonModal() {
-    var modal = document.getElementById("cdi-json-modal");
-    if (!modal) return;
-    var pre = modal.querySelector(".cdi-json-modal__pre");
-    var titleEl = modal.querySelector(".cdi-json-modal__title");
-    function openModal(jsonId, title) {
-      var el = document.getElementById(jsonId);
-      if (!el) return;
-      try {
-        var data = JSON.parse(el.textContent);
-        pre.textContent = JSON.stringify(data, null, 2);
-      } catch (err) {
-        pre.textContent = el.textContent;
-      }
-      titleEl.textContent = title || "Log";
-      modal.hidden = false;
-      document.body.style.overflow = "hidden";
-    }
-    function closeModal() {
-      modal.hidden = true;
-      document.body.style.overflow = "";
-    }
-    document.addEventListener("click", function(e) {
-      var btn = e.target.closest(".btn-json-log");
-      if (btn) {
-        e.preventDefault();
-        openModal(btn.getAttribute("data-json-id"), btn.getAttribute("data-title"));
-        return;
-      }
-      if (e.target.getAttribute("data-cdi-json-close")) closeModal();
-    });
-    document.addEventListener("keydown", function(e) {
-      if (e.key === "Escape" && !modal.hidden) closeModal();
-    });
-  })();
+  setDark(window.matchMedia("(prefers-color-scheme: dark)").matches);
+  theme.addEventListener("click", () => setDark(theme.getAttribute("aria-pressed") !== "true"));
+  document.querySelector("#print").addEventListener("click", () => window.print());
+  filter();
+  document.body.classList.add("interactive-ready");
 })();
