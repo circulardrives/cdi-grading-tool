@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - Release candidate
+
+Technicians can track a drive from intake through retests and disposition, compare saved grades, and share the evidence in a standalone report.
+
 ### Upgrade notes
 
 - Back up the API data directory before upgrading. Scan history moves to SQLite on first startup. Existing JSON snapshots remain on disk. [Migration and rollback checks](docs/QA-history.md).
@@ -217,7 +221,8 @@ See git history and [v0.9.0 release notes](https://github.com/circulardrives/cdi
 ### Added
 - Initial beta release (pre-dashboard CLI line).
 
-[Unreleased]: https://github.com/circulardrives/cdi-grading-tool/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/circulardrives/cdi-grading-tool/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/circulardrives/cdi-grading-tool/releases/tag/v0.15.0
 [0.14.1]: https://github.com/circulardrives/cdi-grading-tool/releases/tag/v0.14.1
 [0.14.0]: https://github.com/circulardrives/cdi-grading-tool/releases/tag/v0.14.0
 [0.13.1]: https://github.com/circulardrives/cdi-grading-tool/releases/tag/v0.13.1
