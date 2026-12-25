@@ -63,6 +63,12 @@ class TestPrerequisites:
         # Should list missing tools
         assert isinstance(missing, list)
 
+    @patch("shutil.which")
+    def test_ignore_nvme_keeps_smartctl_discovery(self, which: MagicMock) -> None:
+        which.side_effect = lambda tool: None if tool in {"nvme", "smartctl"} else "/usr/bin/" + tool
+        assert check_prerequisites(ignore_nvme=True, ignore_ata=True) == ["smartctl"]
+        assert set(check_prerequisites()) == {"nvme", "smartctl"}
+
 
 class TestScanCommands:
     """Test scan command functionality."""

@@ -53,6 +53,37 @@ def is_raid(transport: str | None) -> bool:
     return isinstance(transport, str) and bool(_RAID.fullmatch(transport))
 
 
+def megaraid_buses(devices: list[dict]) -> set[str]:
+    """Only buses for which smartctl exposed physical disks with a usable slot."""
+    buses = set()
+    for device in devices:
+        bus = re.fullmatch(r"/dev/bus/([0-9]+)", str(device.get("name", "")))
+        if bus and "open_error" not in device and re.fullmatch(r"(?:sat\+)?megaraid,[0-9]+", str(device.get("type"))):
+            buses.add(bus[1])
+    return buses
+
+
+def is_megaraid_volume(device: dict, buses: set[str], sys_class: Path = Path("/sys/class")) -> bool:
+    """Avoid counting the RAID volume as another disk alongside its physical targets."""
+    if not buses or device.get("type") != "scsi" or device.get("protocol") != "SCSI":
+        return False
+    path = str(device.get("name", ""))
+    if not re.fullmatch(r"/dev/sd[a-z]+", path):
+        return False
+    try:
+        # Linux megaraid_sas.h defines two physical channels (0, 1) and two
+        # logical channels (2, 3). Validate the driver and the same SCSI host.
+        address = (sys_class / "block" / Path(path).name / "device").resolve(strict=True).name
+        logical = re.fullmatch(r"([0-9]+):[23]:[0-9]+:[0-9]+", address)
+        if not logical or logical[1] not in buses:
+            return False
+        driver = sys_class / "scsi_host" / f"host{logical[1]}" / "proc_name"
+        return driver.read_text(encoding="ascii").strip() == "megaraid_sas"
+    except (OSError, RuntimeError, UnicodeError):
+        # Keep the original device if the driver or topology cannot be confirmed.
+        return False
+
+
 def raid_target(path: str, transport: object) -> bool:
     """Identify controller addresses even when a slot is missing or malformed."""
     marker = str(transport or "").lower().removeprefix("sat+").partition(",")[0]

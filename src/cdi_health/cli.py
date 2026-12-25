@@ -67,45 +67,14 @@ except ImportError:
             __version__ = "dev"
 
 
-# Required tools for real device scanning
-REQUIRED_TOOLS = {
-    "nvme": ["nvme", "smartctl"],  # NVMe requires both nvme and smartctl
-    "ata": ["smartctl"],
-    "scsi": ["sg_map26", "sg_turs"],
-}
-
-# Default required tools (always checked)
-DEFAULT_REQUIRED_TOOLS = ["nvme", "smartctl"]
-
-
 def check_prerequisites(ignore_ata=False, ignore_nvme=False, ignore_scsi=False) -> list[str]:
-    """Check for required tools and return list of missing ones based on device types."""
-    missing = []
-
-    # Always check default required tools (nvme and smartctl)
-    for tool in DEFAULT_REQUIRED_TOOLS:
-        if not shutil.which(tool):
-            missing.append(tool)
-
-    # Check NVMe-specific tools if not ignoring NVMe (already checked above, but keep for clarity)
+    """smartctl discovers every protocol. Only require helpers for enabled protocols."""
+    required = ["smartctl"]
     if not ignore_nvme:
-        for tool in REQUIRED_TOOLS["nvme"]:
-            if tool not in DEFAULT_REQUIRED_TOOLS and not shutil.which(tool):
-                missing.append(tool)
-
-    # Check ATA tools if not ignoring ATA (smartctl is already checked above)
-    if not ignore_ata:
-        for tool in REQUIRED_TOOLS["ata"]:
-            if tool not in DEFAULT_REQUIRED_TOOLS and not shutil.which(tool):
-                missing.append(tool)
-
-    # Check SCSI tools if not ignoring SCSI
+        required.append("nvme")
     if not ignore_scsi:
-        for tool in REQUIRED_TOOLS["scsi"]:
-            if tool not in DEFAULT_REQUIRED_TOOLS and not shutil.which(tool):
-                missing.append(tool)
-
-    return missing
+        required.extend(("sg_map26", "sg_turs"))
+    return [tool for tool in required if not shutil.which(tool)]
 
 
 def load_threshold_config(config_path: str | None, grading_profile: str | None = None) -> None:

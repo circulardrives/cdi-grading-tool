@@ -38,7 +38,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 # Exceptions
-from cdi_health.classes.evidence import collect_evidence, is_raid, passthrough_type, raid_target
+from cdi_health.classes.evidence import (
+    collect_evidence,
+    is_megaraid_volume,
+    is_raid,
+    megaraid_buses,
+    passthrough_type,
+    raid_target,
+)
 from cdi_health.classes.exceptions import CommandException, DevicesException
 
 # Helpers
@@ -1043,13 +1050,19 @@ class Devices:
 
         # Loop Devices — smartctl omits "devices" entirely when none are visible
         # (e.g. an API container without /dev access); that is zero drives, not an error.
-        for device in json_output.get("devices") or []:
+        discovered = json_output.get("devices") or []
+        buses = megaraid_buses(discovered)
+        for device in discovered:
             # If Open Error in Drive
             if "open_error" in device:
                 # Append to Failure List
                 self.failures.append(device)
 
                 # Continue
+                continue
+
+            if is_megaraid_volume(device, buses):
+                logger.info("Skipping MegaRAID logical volume %s alongside physical targets", device["name"])
                 continue
 
             # Only a concrete, recognized slot may address an individual RAID disk.

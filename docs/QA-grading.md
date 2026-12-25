@@ -30,4 +30,10 @@ Use authorized test media with known serials, known defect counts and independen
 3. With a pre-locked test drive, a pre-sanitized NVMe device and a zoned disk, compare the optional read-only probe output to the report. Repeat without optional tools and check that missing evidence stays unknown.
 4. Run with mock inputs on a machine without hardware access and verify the same stored evidence without probing the host. Compare dashboard details with exported JSON, HTML, PDF and CSV. Record failures with redacted fixtures.
 
+### MegaRAID physical-drive check
+
+On Linux, compare the controller's read-only physical and virtual drive inventories with `smartctl --scan-open -j`. Record physical device IDs separately from enclosure slot numbers. A RAID1 mirror with two physical targets and one logical volume should yield two physical results. Check serials, transport selectors, SMART availability and warning flags in JSON, CSV and HTML. The volume may be excluded only when the driver, logical channel and physical targets on that host are confirmed. An unknown topology must remain visible.
+
+When the controller exposes drives through SCSI, repeat with `cdi-health scan --ignore-nvme -o json` on a system without nvme-cli. Verify that the controller members remain visible while direct NVMe devices are excluded. For missing critical counters, check the configured cap and `PASSTHROUGH_INCOMPLETE`. An unreadable SMART status must remain ungraded. Do not issue self-tests to a shared controller path.
+
 Treat any identity mismatch, false clean result, incorrect certification, silent device omission or false erase claim as a blocker. Record skipped hardware combinations explicitly.

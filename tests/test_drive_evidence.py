@@ -146,6 +146,32 @@ def test_selftest_ata_and_scsi(entry, failed):
     assert HealthScoreCalculator._ata_scsi_selftest_entry_failed(entry) is failed
 
 
+def test_megaraid_volume_requires_confirmed_driver_channel_and_physical_targets(tmp_path):
+    volume = {"name": "/dev/sda", "type": "scsi", "protocol": "SCSI"}
+    targets = [{"name": "/dev/bus/0", "type": f"megaraid,{slot}", "protocol": "SCSI"} for slot in (2, 3)]
+    buses = evidence.megaraid_buses([volume, *targets])
+    assert buses == {"0"}
+    assert not evidence.is_megaraid_volume(volume, buses, tmp_path)
+    driver = tmp_path / "scsi_host/host0/proc_name"
+    driver.parent.mkdir(parents=True)
+    driver.write_text("megaraid_sas\n")
+    device = tmp_path / "block/sda/device"
+    device.parent.mkdir(parents=True)
+    for channel in range(4):
+        target = tmp_path / f"0:{channel}:0:0"
+        target.mkdir()
+        device.symlink_to(target)
+        assert evidence.is_megaraid_volume(volume, buses, tmp_path) == (channel >= 2)
+        device.unlink()
+    device.symlink_to(tmp_path / "0:2:0:0")
+    assert not evidence.is_megaraid_volume(volume, {"1"}, tmp_path)
+    assert not evidence.is_megaraid_volume(volume, set(), tmp_path)
+    assert not evidence.is_megaraid_volume(dict(volume, type="megaraid,3"), buses, tmp_path)
+    assert not evidence.megaraid_buses([dict(targets[0], open_error="busy"), dict(targets[1], type="unknown")])
+    driver.write_text("other_driver")
+    assert not evidence.is_megaraid_volume(volume, buses, tmp_path)
+
+
 def test_two_megaraid_drives_share_a_bus(monkeypatch, tmp_path):
     from cdi_health.classes.devices import Command
 
