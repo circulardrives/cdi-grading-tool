@@ -1,3 +1,4 @@
+import { controllerOf } from "@/components/self-tests/self-test-format"
 import { requireLiveMode } from "@/lib/mock-mode"
 import { appConfig } from "@/lib/config"
 import type {
@@ -120,7 +121,10 @@ const apiFetch: typeof fetch = __CDI_DEMO__
     }
   : (input, init) => fetch(input, init)
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function request<T>(
+  path: string,
+  init: RequestInit = {}
+): Promise<T> {
   const headers = new Headers(init.headers)
   headers.set("Accept", "application/json")
 
@@ -204,6 +208,8 @@ export function startSelfTest(
   body: SelfTestStartRequest
 ): Promise<JobResponse> {
   requireLiveMode()
+  if (!body.device || controllerOf(body.device) !== body.device)
+    throw new Error("Choose one controller or whole disk.")
   return request<JobResponse>("/api/v1/selftests", {
     method: "POST",
     body: JSON.stringify(body),
@@ -408,12 +414,7 @@ export async function downloadDrivesCsv(bench?: string | null): Promise<void> {
   const disposition = response.headers.get("Content-Disposition") ?? ""
   const filename =
     /filename="([^"]+)"/.exec(disposition)?.[1] ?? "cdi-drives.csv"
-  const url = URL.createObjectURL(await response.blob())
-  const anchor = document.createElement("a")
-  anchor.href = url
-  anchor.download = filename
-  anchor.click()
-  window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  saveBlob(await response.blob(), filename)
 }
 
 /** True when the API predates an endpoint (older cdi-health-api). */
@@ -427,3 +428,24 @@ export function isValidationError(error: unknown): boolean {
 }
 
 export { ApiError }
+
+/** Preserve signed JSON verbatim rather than parsing and serializing it. */
+export async function fetchFile(path: string) {
+  const response = await apiFetch(`${appConfig.apiBaseUrl}/api/v1/${path}`)
+  if (!response.ok)
+    throw new ApiError(await parseErrorMessage(response), response.status)
+  return response.blob()
+}
+
+export async function downloadFile(path: string, filename: string) {
+  saveBlob(await fetchFile(path), filename)
+}
+
+export function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement("a")
+  anchor.href = url
+  anchor.download = filename
+  anchor.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}

@@ -29,6 +29,7 @@ import {
   TableRow,
 } from "@workspace/ui/components/table"
 
+import { Certificate } from "./certificate"
 import { ScanReportButtons } from "@/components/reporting/scan-report-actions"
 import {
   Card,
@@ -303,6 +304,9 @@ export function SavedScanDetail({ scanId }: { scanId: string }) {
         <div className="flex flex-col gap-2.5">
           <SectionLabel>Report</SectionLabel>
           <ScanReportButtons scanId={scanId} />
+          {!__CDI_DEMO__ && !entry.mock && (
+            <Certificate key={scanId} scanId={scanId} />
+          )}
           <p className="text-[15px] text-muted-foreground">
             Grades are shown exactly as they were at scan time.
           </p>

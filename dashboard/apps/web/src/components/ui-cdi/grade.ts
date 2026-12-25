@@ -176,6 +176,10 @@ const UNGRADED_REASON_TEXT: Record<string, string> = {
 }
 
 const FLAG_TEXT: Record<string, string> = {
+  PASSTHROUGH_INCOMPLETE: "The adapter did not return all health readings",
+  FIRMWARE_ADVISORY: "Review the firmware advisory before reusing this drive",
+  ZONED_DRIVE: "Check that the intended system supports zoned storage",
+  SMR_DRIVE: "Check workload suitability for shingled magnetic recording",
   TUR_NOT_READY:
     "Readiness check not supported by this firmware — health data is fine",
   TUR_UNAVAILABLE:

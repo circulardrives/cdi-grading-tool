@@ -89,6 +89,15 @@ export type DeviceRecord = {
   attribute_grades?: Record<string, AttributeGrade> | null
   /** Scoring drive class ("consumer" | "enterprise"); unrelated to the UI DriveClass. */
   drive_class?: string | null
+  drive_class_reason?: string | null
+  transport?: string | null
+  recording_type?: string | null
+  sed_locked?: boolean | null
+  sed_locking_enabled?: boolean | null
+  security_locked?: boolean | null
+  sanitize_status?: string | null
+  erase_verified?: boolean | null
+  firmware_advisories?: Array<{ url: string; severity: string }>
   final_grade?: string | null
   grading_status?: GradingStatus | null
   ungraded_reasons?: string[] | null
@@ -351,7 +360,7 @@ export type DriveColumn = {
 }
 
 export type SelfTestStartRequest = {
-  device?: string
+  device: string
   /** Run on this registered bench instead of the API's own drives. */
   machine_id?: string
   test_type?: "short" | "extended"

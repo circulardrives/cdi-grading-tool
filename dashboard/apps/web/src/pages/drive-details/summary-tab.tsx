@@ -356,6 +356,59 @@ function KeyNumbersSection({ row }: { row: DriveRow }) {
   )
 }
 
+function EvidenceSection({ row }: { row: DriveRow }) {
+  const device = row.device
+  const status = (value: boolean | null | undefined) =>
+    value === true ? "Yes" : value === false ? "No" : "Unknown"
+  const details = [
+    ["Drive class", device.drive_class],
+    ["Class evidence", device.drive_class_reason],
+    ["Adapter", device.transport],
+    ["Recording type", device.recording_type],
+    ["SED locking enabled", status(device.sed_locking_enabled)],
+    ["SED locked", status(device.sed_locked)],
+    ["Sanitize status", device.sanitize_status || "Unknown"],
+    ["Global data erased (controller)", status(device.erase_verified)],
+  ]
+  return (
+    <PageSection title="Drive evidence">
+      {device.security_locked && (
+        <Note tone="warn">Security lock detected</Note>
+      )}
+      <dl>
+        {details
+          .filter(([, value]) => value)
+          .map(([label, value]) => (
+            <div
+              className="flex flex-wrap justify-between gap-x-4 border-b py-2"
+              key={label}
+            >
+              <dt className="text-muted-foreground">{label}</dt>
+              <dd className="font-semibold break-words">{value}</dd>
+            </div>
+          ))}
+      </dl>
+      {Array.isArray(device.firmware_advisories) &&
+        device.firmware_advisories.map(
+          (item, i) =>
+            typeof item?.url === "string" &&
+            /^https:\/\//i.test(item.url) && (
+              <p className="mt-3" key={i}>
+                <a
+                  className="text-link underline"
+                  href={item.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Firmware advisory ({String(item.severity)})
+                </a>
+              </p>
+            )
+        )}
+    </PageSection>
+  )
+}
+
 function HistorySection({ row }: { row: DriveRow }) {
   const history = useDriveHistory(
     row.benchId,
@@ -463,6 +516,7 @@ export function SummaryTab({ row }: { row: DriveRow }) {
       <div className="flex min-w-0 flex-col gap-6">
         <KeyNumbersSection row={row} />
         <FlagsSection row={row} />
+        <EvidenceSection row={row} />
       </div>
       <div className="min-w-0 xl:col-span-2">
         <HistorySection row={row} />
