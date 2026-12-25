@@ -21,6 +21,7 @@ import {
 export type QueuedDrive = { testType: TestType; phase: "waiting" | "starting" }
 
 export type BenchQueue = {
+  generation: number
   /** Drives waiting for their start request, in order (controller paths). */
   pending: ReadonlyMap<string, QueuedDrive>
   /** Drives whose start failed, with a plain reason. Cleared on the next start. */
@@ -32,6 +33,7 @@ export type BenchQueue = {
 }
 
 const EMPTY: BenchQueue = {
+  generation: 0,
   pending: new Map(),
   failures: new Map(),
   started: new Map(),
@@ -39,6 +41,13 @@ const EMPTY: BenchQueue = {
 }
 
 const queues = new Map<string, BenchQueue>()
+// A removed device can be replaced under the same /dev path. Invalidate
+// pending starts and even a request in its busy-retry delay.
+export function cancelQueuedTests(machineId: string | null) {
+  const key = benchKey(machineId)
+  update(key, (queue) => ({ ...EMPTY, generation: queue.generation + 1 }))
+}
+
 const draining = new Set<string>()
 const listeners = new Set<() => void>()
 
@@ -101,10 +110,13 @@ async function startOne(
   machineId: string | null,
   benchName: string,
   device: string,
-  testType: TestType
+  testType: TestType,
+  generation: number
 ): Promise<StartOutcome> {
   let job
   for (let attempt = 1; ; attempt += 1) {
+    if (generation !== read(benchKey(machineId)).generation)
+      return { ok: false, reason: "Drive removed" }
     try {
       job = await startSelfTest({
         device,
@@ -208,9 +220,16 @@ async function drain(
         return { ...queue, pending }
       })
 
+      const generation = read(key).generation
       let outcome: StartOutcome
       try {
-        outcome = await startOne(machineId, benchName, device, testType)
+        outcome = await startOne(
+          machineId,
+          benchName,
+          device,
+          testType,
+          generation
+        )
       } catch (error) {
         const reason =
           error instanceof StaleBenchApiError
@@ -224,6 +243,15 @@ async function drain(
         if (isBenchLevel(error)) {
           benchError = reason
         }
+      }
+
+      if (generation !== read(key).generation) {
+        toast.warning(
+          "Drive removed. Check the bench before starting more tests."
+        )
+        benchError = null
+        if (!read(key).pending.size) return
+        continue
       }
 
       // A bench we can't reach fails everything still waiting, with the same line.
@@ -246,6 +274,7 @@ async function drain(
           failures.set(other, benchError ?? "")
         }
         return {
+          generation,
           pending,
           failures,
           started,

@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -29,12 +30,13 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from threading import Event, Lock
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
 from cdi_health.api.discovery import (
@@ -46,9 +48,12 @@ from cdi_health.api.discovery import (
     is_same_instance,
     running_in_container,
 )
+from cdi_health.api.events import Events, background_workers
 from cdi_health.api.history import ScanHistoryStore
+from cdi_health.api.inventory import router as inventory_router
 from cdi_health.api.jobs import JobStore
-from cdi_health.api.machines import MachineStore, bench_display_name, load_or_create_instance_id
+from cdi_health.api.machines import MachineStore, bench_display_name, load_or_create_instance_id, utc_now_iso
+from cdi_health.api.operators import Audit, load_users
 from cdi_health.api.remote import (
     RemoteAddressError,
     RemoteHostClient,
@@ -87,6 +92,7 @@ from cdi_health.api.security import (
     auth_mode,
     client_is_loopback,
     is_root_user,
+    no_auth_mode,
     optional_api_token,
     verify_api_token,
     warn_if_auth_disabled,
@@ -107,6 +113,7 @@ from cdi_health.api.services import (
     run_selftest_start,
     weasyprint_available,
 )
+from cdi_health.certificates import issue
 from cdi_health.classes.formatter import CSVFormatter
 from cdi_health.cli import __version__ as PACKAGE_VERSION
 from cdi_health.cli import check_prerequisites
@@ -145,6 +152,11 @@ class ApiState:
         self.machine_store = MachineStore()
         self.instance_id = load_or_create_instance_id(self.machine_store.data_dir)
         self.history_store = ScanHistoryStore()
+        self.events = Events()
+        self.users = load_users()
+        if self.users and no_auth_mode():
+            raise RuntimeError("Named users cannot be combined with no-auth mode")
+        self.audit = Audit(self.machine_store.data_dir) if self.users else None
         # Only one scan / report / self-test start may touch drives at a time.
         # Busy callers get HTTP 409 instead of queueing (see hardware_session).
         self.hardware_lock = Lock()
@@ -204,7 +216,8 @@ def create_app() -> FastAPI:
         if bind_host:
             assert_token_required_for_bind(bind_host)
         try:
-            yield
+            with background_workers(app.state.runtime.events, _refresh_hotplug):
+                yield
         finally:
             app.state.runtime.selftest_executor.shutdown(wait=False, cancel_futures=False)
 
@@ -215,6 +228,73 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.state.runtime = ApiState()
+    app.include_router(inventory_router)
+
+    if app.state.runtime.audit:
+
+        @app.middleware("http")
+        async def audit_actions(request: Request, call_next):
+            status = 500
+            try:
+                response = await call_next(request)
+                status = response.status_code
+                return response
+            finally:
+                if getattr(request.state, "actor", None) and (
+                    request.method != "GET"
+                    or request.url.path.endswith("/certificate")
+                    or request.query_params.get("refresh")
+                    or request.url.path.endswith("/discover")
+                ):
+                    await asyncio.to_thread(app.state.runtime.audit.append, request, status)
+
+    @app.get("/api/v1/audit")
+    def audit(limit: int = Query(100, ge=1, le=1000), _: None = Depends(verify_api_token)):
+        if not app.state.runtime.audit:
+            raise HTTPException(404, "Named operators are not configured")
+        return app.state.runtime.audit.recent(limit)
+
+    @app.get("/api/v1/events")
+    async def events(_: None = Depends(verify_api_token)):
+        return StreamingResponse(
+            app.state.runtime.events.stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/v1/history/{scan_id}/certificate")
+    def certificate(scan_id: str, request: Request, _: None = Depends(verify_api_token)):
+        runtime = app.state.runtime
+        filename = os.getenv("CDI_HEALTH_SIGNING_KEY")
+        if not filename or not runtime.users:
+            raise HTTPException(503, "Signing requires a station key and named operators")
+        entry = runtime.history_store.get_scan(scan_id)
+        if not entry:
+            raise HTTPException(404, "Scan not found")
+        if entry.get("mock") or not entry.get("thresholds_sha256") or not entry.get("tool_version"):
+            raise HTTPException(409, "Only non-demo scans with recorded grading provenance can be signed")
+        try:
+            document = issue(entry, Path(filename), runtime.instance_id, request.state.actor, utc_now_iso())
+        except (ValueError, OSError, TypeError) as exc:
+            raise HTTPException(503, "Check the station signing key and permissions") from exc
+        return JSONResponse(
+            document,
+            headers={"Content-Disposition": f'attachment; filename="cdi-{scan_id}.json"', "Cache-Control": "no-store"},
+        )
+
+    def _refresh_hotplug() -> bool:
+        runtime = app.state.runtime
+        if os.getenv(DEFAULT_MOCK_DATA_ENV):
+            return True
+        try:
+            with runtime.hardware_session():
+                runtime.events.publish("scan.started", {"machine_id": None})
+                request = ScanRequest()
+                result = run_scan(request)
+                _persist_successful_scan(runtime, result, request)
+            return True
+        except HardwareBusyError:
+            return False
 
     app.add_middleware(
         CORSMiddleware,
@@ -294,11 +374,12 @@ def create_app() -> FastAPI:
                 machine = runtime.machine_store.record_scan(request.machine_id, result, success=True)
                 if machine is None:
                     raise HTTPException(status_code=404, detail="Machine not found")
-        runtime.history_store.record_scan(
+        entry = runtime.history_store.record_scan(
             result,
             machine_id=request.machine_id,
             mock=mock,
         )
+        runtime.events.recorded(entry)
 
     def _get_machine_or_404(machine_id: str) -> dict[str, Any]:
         machine = app.state.runtime.machine_store.get_machine(machine_id)
@@ -377,11 +458,13 @@ def create_app() -> FastAPI:
         # Remote results never replace runtime.latest_scan (this API's own drives).
         if runtime.machine_store.record_scan(machine["id"], result, success=True) is None:
             raise HTTPException(status_code=404, detail="Machine not found")
-        runtime.history_store.record_scan(result, machine_id=machine["id"], mock=False)
+        entry = runtime.history_store.record_scan(result, machine_id=machine["id"], mock=bool(result.get("mock")))
+        runtime.events.recorded(entry)
         return result
 
     @app.post("/api/v1/scan", response_model=ScanResponse)
-    def scan(request: ScanRequest, _: None = Depends(verify_api_token)) -> ScanResponse:
+    def scan(request: ScanRequest, http: Request, _: None = Depends(verify_api_token)) -> ScanResponse:
+        http.state.target = request.machine_id or "local"
         runtime = app.state.runtime
         if request.machine_id:
             machine = _get_machine_or_404(request.machine_id)
@@ -901,7 +984,10 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=403, detail="Self-tests are disabled while the API uses mock data.")
 
     @app.post("/api/v1/selftests", response_model=JobResponse)
-    def start_selftests(request: SelfTestStartRequest, _: None = Depends(verify_api_token)) -> JobResponse:
+    def start_selftests(
+        request: SelfTestStartRequest, http: Request, _: None = Depends(verify_api_token)
+    ) -> JobResponse:
+        http.state.target = f"{request.machine_id or 'local'}:{request.device or 'all NVMe'}"
         _require_live_selftests()
         runtime = app.state.runtime
         remote = _remote_machine_for(request.machine_id)
@@ -981,7 +1067,8 @@ def create_app() -> FastAPI:
             _raise_mapped(exc, context="self-test status")
 
     @app.post("/api/v1/selftests/abort")
-    def selftest_abort(request: SelfTestAbortRequest, _: None = Depends(verify_api_token)) -> dict:
+    def selftest_abort(request: SelfTestAbortRequest, http: Request, _: None = Depends(verify_api_token)) -> dict:
+        http.state.target = f"{request.machine_id or 'local'}:{request.device or 'all NVMe'}"
         _require_live_selftests()
         remote = _remote_machine_for(request.machine_id)
         if remote is not None:

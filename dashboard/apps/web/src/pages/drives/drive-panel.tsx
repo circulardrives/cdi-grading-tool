@@ -6,6 +6,7 @@ import { type ReactNode } from "react"
 import { Link, useLocation } from "react-router-dom"
 import { ActivityIcon, ArrowRightIcon, FileTextIcon, XIcon } from "lucide-react"
 
+import { selfTestTarget } from "@/components/self-tests/self-test-format"
 import { Button } from "@workspace/ui/components/button"
 import { Spinner } from "@workspace/ui/components/spinner"
 import { cn } from "@workspace/ui/lib/utils"
@@ -29,7 +30,6 @@ import {
 import {
   formatScanTime,
   healthySignals,
-  isNvme,
   isToday,
   keyNumbers,
 } from "./drive-format"
@@ -284,7 +284,7 @@ export function DrivePanel({
       </div>
 
       <div className="flex flex-wrap gap-2.5 border-t px-6 py-4 max-sm:px-4">
-        {isNvme(device) ? (
+        {selfTestTarget(device) ? (
           <Button variant="outline" asChild>
             <Link to={selfTestHref}>
               <ActivityIcon data-icon="inline-start" />

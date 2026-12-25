@@ -76,7 +76,10 @@ export function deviceBadgeVariant(device: DeviceRecord): BadgeVariant {
   if (isUngradedDevice(device)) {
     return "outline"
   }
-  return healthBadgeVariant(device.health_status, device.health_grade)
+  return healthBadgeVariant(
+    device.health_status,
+    device.final_grade ?? device.health_grade
+  )
 }
 
 /** Letter grade for display; "Ungraded" instead of a letter for UNGRADED drives. */
@@ -84,17 +87,16 @@ export function formatGradeLabel(device: DeviceRecord): string {
   if (isUngradedDevice(device)) {
     return "Ungraded"
   }
-  return device.health_grade ?? device.final_grade ?? "—"
+  return device.final_grade ?? device.health_grade ?? "—"
 }
 
 export function formatHealthLabel(device: DeviceRecord): string {
   if (isUngradedDevice(device)) {
     return "Ungraded"
   }
-  if (device.health_grade) {
-    return device.health_grade
-  }
-  return device.health_status ?? "—"
+  return (
+    device.final_grade ?? device.health_grade ?? device.health_status ?? "—"
+  )
 }
 
 export function formatHealthScore(device: DeviceRecord): string | number {

@@ -1,8 +1,9 @@
 {
   "name": "cdi-dashboard",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "private": true,
   "scripts": {
+    "test": "bun test ./apps/web/tests",
     "build": "turbo build",
     "dev": "turbo dev",
     "start": "bun run --cwd apps/web preview",
@@ -16,7 +17,7 @@
     "turbo": "^2.8.17",
     "typescript": "5.9.3"
   },
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "engines": {
     "node": ">=20"
   },

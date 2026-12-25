@@ -5,15 +5,11 @@
 import { Link } from "react-router-dom"
 import { ActivityIcon, CopyIcon } from "lucide-react"
 
+import { selfTestTarget } from "@/components/self-tests/self-test-format"
 import { Button } from "@workspace/ui/components/button"
 
 import { Card, GradeChip } from "@/components/ui-cdi"
-import {
-  formatInt,
-  isNvme,
-  reported,
-  toNumber,
-} from "@/pages/drives/drive-format"
+import { formatInt, reported, toNumber } from "@/pages/drives/drive-format"
 import { ReportButton } from "@/pages/drives/drive-panel"
 import type { DriveRow } from "@/pages/drives/use-drive-rows"
 
@@ -76,7 +72,7 @@ export function DriveHeader({
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2.5">
-        {isNvme(device) && selfTestHref ? (
+        {selfTestTarget(device) && selfTestHref ? (
           <Button variant="outline" asChild>
             <Link to={selfTestHref}>
               <ActivityIcon data-icon="inline-start" />
@@ -85,6 +81,15 @@ export function DriveHeader({
           </Button>
         ) : null}
         <ReportButton row={row} />
+        {row.serial && !__CDI_DEMO__ && (
+          <Button variant="outline" asChild>
+            <Link
+              to={`/inventory?${new URLSearchParams({ serial: row.serial })}`}
+            >
+              History & inventory
+            </Link>
+          </Button>
+        )}
         {row.serial ? (
           <Button
             variant="outline"

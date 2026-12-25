@@ -103,8 +103,9 @@ class TestThresholdsYamlConsumed:
         )
 
         # Every leaf in the YAML must exist in the merged config dict
+        missing = object()
         for leaf in _leaf_paths(loaded):
-            assert cfg.get(*leaf) is not None, f"YAML key {'/'.join(leaf)} not loaded into config"
+            assert cfg.get(*leaf, default=missing) is not missing, f"YAML key {'/'.join(leaf)} not loaded into config"
 
     def test_calculator_loads_grade_bands_from_config(self) -> None:
         path = get_default_config_path()

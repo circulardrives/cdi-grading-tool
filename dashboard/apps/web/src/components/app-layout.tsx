@@ -8,6 +8,7 @@ import { Outlet, useLocation } from "react-router-dom"
 import { SidebarInset, SidebarProvider } from "@workspace/ui/components/sidebar"
 import { TooltipProvider } from "@workspace/ui/components/tooltip"
 
+import { useScanEvents } from "@/hooks/use-scan-events"
 import { AppHeader } from "@/components/app-header"
 import { pageScopedFor, pageTitleFor } from "@/components/app-routes"
 import { AppSidebar } from "@/components/app-sidebar"
@@ -24,6 +25,7 @@ function startsCollapsed(): boolean {
 }
 
 export function AppLayout() {
+  useScanEvents()
   const location = useLocation()
   const [open, setOpen] = useState(() => !startsCollapsed())
   const title = pageTitleFor(location.pathname)

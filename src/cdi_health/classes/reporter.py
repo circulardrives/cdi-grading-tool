@@ -25,23 +25,24 @@ Generates detailed HTML and PDF reports for device health.
 
 from __future__ import annotations
 
+import base64
 import csv
 import html
 import json
+from collections import Counter
 from datetime import datetime, timezone
+from importlib import resources
 from pathlib import Path
 
 from cdi_health.classes.config import ThresholdConfig
-from cdi_health.classes.explain import attach_explanation
-from cdi_health.classes.revert import csv_safe, flag_duplicate_serials, is_ungraded, revert_fields, score_bucket
+from cdi_health.classes.formatter import grade_for_output
+from cdi_health.classes.revert import csv_safe, flag_duplicate_serials, is_ungraded, score_bucket
 from cdi_health.classes.scoring import HealthScoreCalculator
 
 
 def _read_asset(name: str) -> str:
-    """Load packaged brand asset (palette CSS, logo SVG)."""
+    """Load packaged assets for a self-contained report."""
     try:
-        from importlib import resources
-
         return (resources.files("cdi_health.assets") / name).read_text(encoding="utf-8")
     except Exception:
         alt = Path(__file__).resolve().parent.parent / "assets" / name
@@ -62,7 +63,37 @@ def _prepare_logo_svg(svg: str) -> str:
     )
 
 
-# Primary report tabs (left nav), in display order
+def _font_css() -> str:
+    """Include the dashboard's Latin variable fonts and redistribution notices offline."""
+    faces = []
+    for font, family in (("source-sans-3", "Source Sans 3"), ("jetbrains-mono", "JetBrains Mono")):
+        data = (resources.files("cdi_health.assets") / f"{font}.woff2").read_bytes()
+        encoded = base64.b64encode(data).decode("ascii")
+        faces.append(
+            f"/* {family}\n{_read_asset(f'{font}-OFL.txt')} */\n"
+            f"@font-face {{font-family:'{family}';font-weight:100 800;font-display:swap;"
+            f"src:url(data:font/woff2;base64,{encoded}) format('woff2')}}"
+        )
+    return "\n".join(faces)
+
+
+def _icon(path: str) -> str:
+    return (
+        '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        f'<path d="{path}"/></svg>'
+    )
+
+
+_GRADES = {"A": "Excellent", "B": "Good", "C": "Fair", "D": "Advisory", "F": "Failed", "U": "Ungraded"}
+
+
+def _report_grade(device: dict) -> str:
+    grade = str(device.get("final_grade") or device.get("health_grade") or "").upper()
+    return grade if grade in _GRADES and not is_ungraded(device) else "U"
+
+
+# Report categories in display order
 _REPORT_TABS: tuple[tuple[str, str], ...] = (
     ("SATA HDD", "sata-hdd"),
     ("SAS HDD", "sas-hdd"),
@@ -132,12 +163,16 @@ class ReportGenerator:
         blank when a column does not apply to that device category.
         """
         enriched = self._prepare_devices(devices)
-        headers = self._advanced_csv_headers(enriched)
+        by_category: dict[str, list[dict]] = {}
+        for device in enriched:
+            by_category.setdefault(device["report_category"], []).append(device)
+        columns = {key: self._advanced_column_specs(key, group) for key, group in by_category.items()}
+        json_columns = {key: self._nvme_csv_json_column_fns(key, group) for key, group in by_category.items()}
+        headers = self._advanced_csv_headers(columns, json_columns)
         rows: list[dict[str, str]] = []
         for d in enriched:
             cat = d.get("report_category", "Other")
-            cat_devices = [x for x in enriched if x.get("report_category") == cat]
-            specs = self._advanced_column_specs(cat, cat_devices)
+            specs = columns[cat]
             row = {h: "" for h in headers}
             row["Report category"] = str(cat)
             for spec in specs:
@@ -156,7 +191,7 @@ class ReportGenerator:
                 if text.casefold() in {"", "-", "—", "n/a", "na", "none", "not applicable", "not reported"}:
                     text = "—"
                 row[h] = text
-            for h, fn in ReportGenerator._nvme_csv_json_column_fns(cat, cat_devices):
+            for h, fn in json_columns[cat]:
                 if h in row:
                     try:
                         row[h] = str(fn(d))
@@ -225,9 +260,7 @@ class ReportGenerator:
                     d["report_category"] = self._device_report_category(d)
                 enriched.append(d)
                 continue
-            score = self.calculator.calculate(device)
-            d = attach_explanation(device, score)
-            d.update(revert_fields(d, score, endurance_limit=self.calculator.config.maximum_ssd_percentage_used))
+            d = grade_for_output(device, self.calculator)
             d["report_category"] = self._device_report_category(d)
             enriched.append(d)
             rescored.append(d)
@@ -267,127 +300,128 @@ class ReportGenerator:
         :param default_view: ``simple`` (grading-focused) or ``advanced`` (full tables + raw fields).
         :param source_label: Optional "Source" line (where the device data came from).
         """
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        timestamp = format_scan_time(datetime.now(timezone.utc))
         dv = default_view if default_view in ("simple", "advanced") else "simple"
+        counts = Counter(self._score_bucket(d) for d in devices)
+        categories = (*_REPORT_TABS, ("Other", "other"))
+        by_cat: dict[str, list[dict]] = {label: [] for label, _ in categories}
+        for device in devices:
+            category = device.get("report_category")
+            by_cat.get(category, by_cat["Other"]).append(device)
 
-        healthy = sum(1 for d in devices if self._score_bucket(d) == "healthy")
-        warning = sum(1 for d in devices if self._score_bucket(d) == "warning")
-        failed = sum(1 for d in devices if self._score_bucket(d) == "failed")
-        ungraded = sum(1 for d in devices if self._score_bucket(d) == "ungraded")
-
-        by_cat: dict[str, list[dict]] = {label: [] for label, _ in _REPORT_TABS}
-        by_cat["Other"] = []
-        for d in devices:
-            cat = d.get("report_category", "Other")
-            if cat not in by_cat:
-                by_cat[cat] = []
-            by_cat[cat].append(d)
-
-        nav_items = []
+        options = []
         panels = []
-        for idx, (label, slug) in enumerate(_REPORT_TABS):
-            count = len(by_cat.get(label, []))
-            nav_items.append(self._sidebar_link(label, slug, count, active=(idx == 0)))
-            panels.append(self._category_panel(label, slug, by_cat.get(label, []), active=(idx == 0)))
+        for label, slug in categories:
+            group = by_cat[label]
+            if group:
+                options.append(f'<option value="{slug}">{label} ({len(group)})</option>')
+            panels.append(self._category_panel(label, slug, group))
 
-        other_devices = by_cat.get("Other", [])
-        if other_devices:
-            nav_items.append(self._sidebar_link("Other", "other", len(other_devices), active=False))
-            panels.append(self._category_panel("Other", "other", other_devices, active=False))
-
-        nav_html = "\n".join(nav_items)
-        panels_html = "\n".join(panels)
-
-        palette_css = _read_asset("cdi_brand_palette.css")
-        logo_svg = _prepare_logo_svg(_read_asset("CDILogo-01.svg"))
-        default_tab_slug = _REPORT_TABS[0][1]
-        source_html = (
-            f'                    <p class="hero-time hero-source">Source: {html.escape(source_label)}</p>\n'
-            if source_label
-            else ""
+        category_filter = ""
+        if len(options) > 1:
+            category_filter = (
+                '<select aria-label="Drive type" id="category"><option value="">All drive types</option>'
+                + "".join(options)
+                + "</select>"
+            )
+        logo = _prepare_logo_svg(_read_asset("CDILogo-01.svg")).replace("0 0 576 395.71", "0 0 220 395.71")
+        source = f'<p class="source">Source: {html.escape(source_label)}</p>' if source_label else ""
+        search = "Search serial, model or host" if self.show_host_columns else "Search serial or model"
+        summary = self._render_summary_strip(
+            len(devices), counts["healthy"], counts["warning"], counts["failed"], counts["ungraded"]
         )
-
         return f"""<!DOCTYPE html>
 <html lang="en">
-{self._render_report_head(timestamp, palette_css)}
-<body data-view="{html.escape(dv)}">
-{self._render_json_log_modal()}
-    <aside class="sidebar">
-        <div class="brand">
-            <div class="brand-logo">{logo_svg}</div>
-            <div class="brand-text">
-                <strong>CDI Health</strong>
-                <span>Circular Drive Initiative</span>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CDI Health Report — {timestamp}</title>
+    <style>
+        {_font_css()}
+        {_read_asset("report-theme.css")}
+        {_read_asset("report.css")}
+    </style>
+</head>
+<body data-view="{dv}">
+    <header class="masthead">
+        <div class="container topbar">
+            <div class="brand">{logo}<div><strong>CDI Health</strong><small>Circular Drive Initiative</small></div></div>
+            <div class="actions interactive">
+                <button id="theme" aria-label="Dark mode" aria-pressed="false" title="Toggle dark mode">
+                    {_icon("M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z")}
+                </button>
+                <button id="print" title="Print all drives and evidence">
+                    {_icon("M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6zM17 11.5h1")} Print all
+                </button>
             </div>
         </div>
-        <nav class="nav-tabs" aria-label="Device categories">
-{nav_html}
-        </nav>
-        <p class="sidebar-foot">Storage health assessment</p>
-    </aside>
-    <main class="main">
-        <header class="hero">
-            <div class="hero-top">
-                <div>
-                    <h1>CDI Health Report</h1>
-                    <p class="hero-sub">Certification evidence pack · serial-keyed drives · grading rationale included</p>
-                    <p class="hero-time">Generated {html.escape(timestamp)}</p>
-{source_html}                </div>
-                <div class="view-mode-bar" role="toolbar" aria-label="Report layout">
-                    <span class="view-mode-label">View</span>
-                    <button type="button" class="mode-btn{self._active_class(dv == "simple")}" data-view="simple">Simple</button>
-                    <button type="button" class="mode-btn{self._active_class(dv == "advanced")}" data-view="advanced">Advanced</button>
+    </header>
+    <main class="container">
+        <header class="heading">
+            <div><h1>Health report</h1>{source}</div>
+            <p>Generated {timestamp}</p>
+        </header>
+        <div class="overview">
+            {self._grade_distribution(devices)}
+            {summary}
+        </div>
+        <section class="inventory" aria-label="Drive inventory">
+            <div class="toolbar interactive">
+                <h2>Drives <span id="result-count" aria-live="polite">{len(devices)}</span></h2>
+                <label class="search">
+                    {_icon("M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM15 15l6 6")}
+                    <input type="search" id="query" aria-label="{search}" placeholder="{search}">
+                </label>
+                {category_filter}
+                <button id="reset" hidden>Clear filters</button>
+                <div class="modes" role="group" aria-label="Report layout">
+                    <button data-view="simple" aria-pressed="{str(dv == "simple").lower()}">Simple</button>
+                    <button data-view="advanced" aria-pressed="{str(dv == "advanced").lower()}">Advanced</button>
                 </div>
             </div>
-        </header>
-
-{self._render_summary_strip(len(devices), healthy, warning, failed, ungraded)}
-
-{panels_html}
-
-        <footer class="page-foot">
-            <p>Generated by CDI Health Scanner</p>
-            <p>© {datetime.now().year} Circular Drive Initiative</p>
-        </footer>
+            {"".join(panels)}
+            <p class="empty" id="empty" {"hidden" if devices else ""}>{"No matching drives" if devices else "No drives in this report"}</p>
+        </section>
+        <footer>Generated by CDI Health Scanner · © {timestamp[:4]} Circular Drive Initiative</footer>
     </main>
-{self._render_report_script(default_tab_slug)}
+    <dialog id="cdi-json-modal" aria-labelledby="dialog-title">
+        <header><h2 id="dialog-title">Drive evidence</h2>
+            <form method="dialog"><button aria-label="Close" autofocus>×</button></form>
+        </header>
+        <div class="dialog-body"></div>
+    </dialog>
+    <script>{_read_asset("report.js")}</script>
 </body>
 </html>"""
 
     @staticmethod
-    def _active_class(active: bool) -> str:
-        return " active" if active else ""
+    def _grade_distribution(devices: list[dict]) -> str:
+        counts = Counter(_report_grade(device) for device in devices)
+        segments = []
+        legend = []
+        for grade, label in _GRADES.items():
+            count = counts[grade]
+            symbol = "?" if grade == "U" else grade
+            if count:
+                share = count / len(devices)
+                text = f"{symbol} · {count}" if share >= 0.12 else symbol if share >= 0.05 else ""
+                segments.append(f'<span class="tone-{grade}" style="flex:{count}">{text}</span>')
+            legend.append(
+                f'<button class="tone-{grade}" data-filter="{grade}" aria-pressed="false" '
+                f'title="{label} · {count}" {"" if count else "disabled"}>'
+                f'<span class="disc">{symbol}</span>{label} <b>{count}</b></button>'
+            )
+        return f"""<section class="distribution">
+            <h2>Grade distribution</h2>
+            <div class="bar" aria-hidden="true">{"".join(segments)}</div>
+            <div class="legend" role="group" aria-label="Filter by grade">{"".join(legend)}</div>
+        </section>"""
 
     @staticmethod
     def _spec_triple(spec: tuple) -> tuple[str, object, str]:
         if len(spec) >= 3:
             return spec[0], spec[1], spec[2]
         return spec[0], spec[1], "text"
-
-    @staticmethod
-    def _render_json_log_modal() -> str:
-        return """    <div id="cdi-json-modal" class="cdi-json-modal" hidden>
-        <div class="cdi-json-modal__backdrop" data-cdi-json-close="1"></div>
-        <div class="cdi-json-modal__dialog" role="dialog" aria-modal="true" aria-labelledby="cdi-json-modal-title">
-            <header class="cdi-json-modal__head">
-                <h3 class="cdi-json-modal__title" id="cdi-json-modal-title">Log</h3>
-                <button type="button" class="cdi-json-modal__close" data-cdi-json-close="1" aria-label="Close">×</button>
-            </header>
-            <pre class="cdi-json-modal__pre"></pre>
-        </div>
-    </div>"""
-
-    def _render_report_head(self, timestamp: str, palette_css: str) -> str:
-        return f"""<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>CDI Health Report — {html.escape(timestamp)}</title>
-    <style>
-        @import url("https://fonts.googleapis.com/css2?family=Source+Sans+3:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap");
-        {palette_css}
-        {self._get_report_layout_css()}
-    </style>
-</head>"""
 
     @staticmethod
     def _summary_card(label: str, value: int, variant: str = "") -> str:
@@ -408,111 +442,9 @@ class ReportGenerator:
         ]
         if ungraded:
             cards.append(self._summary_card("Ungraded", ungraded))
-        return f"""        <section class="summary-strip" aria-label="Fleet summary">
-            {"".join(cards)}
+        return f"""        <section class="summary">
+            <h2>Health summary</h2><div class="summary-strip">{"".join(cards)}</div>
         </section>"""
-
-    @staticmethod
-    def _render_report_script(default_tab_slug: str) -> str:
-        return f"""    <script>
-    (function() {{
-      function setView(mode) {{
-        if (mode !== "simple" && mode !== "advanced") mode = "simple";
-        document.body.setAttribute("data-view", mode);
-        document.querySelectorAll(".mode-btn").forEach(function(b) {{
-          b.classList.toggle("active", b.getAttribute("data-view") === mode);
-        }});
-        try {{ localStorage.setItem("cdi-report-view", mode); }} catch (e) {{}}
-      }}
-
-      document.querySelectorAll(".mode-btn").forEach(function(btn) {{
-        btn.addEventListener("click", function() {{
-          setView(btn.getAttribute("data-view"));
-        }});
-      }});
-
-      try {{
-        var savedView = localStorage.getItem("cdi-report-view");
-        if (savedView === "simple" || savedView === "advanced") setView(savedView);
-      }} catch (e) {{}}
-
-      var tabs = document.querySelectorAll(".nav-tabs .tab-btn");
-      var panels = document.querySelectorAll(".tab-panel");
-
-      function show(slug) {{
-        tabs.forEach(function(t) {{
-          t.classList.toggle("active", t.getAttribute("data-tab") === slug);
-        }});
-        panels.forEach(function(p) {{
-          p.classList.toggle("active", p.getAttribute("data-panel") === slug);
-        }});
-        try {{ localStorage.setItem("cdi-report-tab", slug); }} catch (e) {{}}
-      }}
-
-      tabs.forEach(function(btn) {{
-        btn.addEventListener("click", function(e) {{
-          e.preventDefault();
-          show(btn.getAttribute("data-tab"));
-        }});
-      }});
-
-      var initial = "{default_tab_slug}";
-      try {{
-        var savedTab = localStorage.getItem("cdi-report-tab");
-        if (savedTab) initial = savedTab;
-      }} catch (e) {{}}
-
-      if (!document.querySelector('.tab-panel[data-panel="' + initial + '"]')) {{
-        initial = "{default_tab_slug}";
-      }}
-
-      show(initial);
-
-      (function cdiJsonModal() {{
-        var modal = document.getElementById("cdi-json-modal");
-        if (!modal) return;
-        var pre = modal.querySelector(".cdi-json-modal__pre");
-        var titleEl = modal.querySelector(".cdi-json-modal__title");
-        function openModal(jsonId, title) {{
-          var el = document.getElementById(jsonId);
-          if (!el) return;
-          try {{
-            var data = JSON.parse(el.textContent);
-            pre.textContent = JSON.stringify(data, null, 2);
-          }} catch (err) {{
-            pre.textContent = el.textContent;
-          }}
-          titleEl.textContent = title || "Log";
-          modal.hidden = false;
-          document.body.style.overflow = "hidden";
-        }}
-        function closeModal() {{
-          modal.hidden = true;
-          document.body.style.overflow = "";
-        }}
-        document.addEventListener("click", function(e) {{
-          var btn = e.target.closest(".btn-json-log");
-          if (btn) {{
-            e.preventDefault();
-            openModal(btn.getAttribute("data-json-id"), btn.getAttribute("data-title"));
-            return;
-          }}
-          if (e.target.getAttribute("data-cdi-json-close")) closeModal();
-        }});
-        document.addEventListener("keydown", function(e) {{
-          if (e.key === "Escape" && !modal.hidden) closeModal();
-        }});
-      }})();
-    }})();
-    </script>"""
-
-    def _sidebar_link(self, label: str, slug: str, count: int, active: bool = False) -> str:
-        badge = f'<span class="tab-count">{count}</span>'
-        active_class = self._active_class(active)
-        return f"""            <a href="#" class="tab-btn{active_class}" data-tab="{html.escape(slug)}" data-label="{html.escape(label)}">
-                <span class="tab-title">{html.escape(label)}</span>
-                {badge}
-            </a>"""
 
     @staticmethod
     def _serial_label(device: dict) -> str:
@@ -588,12 +520,11 @@ class ReportGenerator:
     def _badge_html(text: str, variant: str) -> str:
         return f'<span class="badge badge--{html.escape(variant)}">{html.escape(text)}</span>'
 
-    def _grade_badge(self, grade: str) -> str:
-        g = (grade or "F").upper()
-        if g in ("UNGRADED", "U"):
-            return self._badge_html("UNGRADED", "muted")
-        variant = {"A": "ok", "B": "ok", "C": "warn", "D": "warn", "F": "bad"}.get(g, "muted")
-        return self._badge_html(f"Grade {g}", variant)
+    @staticmethod
+    def _grade_badge(grade: str) -> str:
+        label = "UNGRADED" if grade == "U" else f"Grade {grade}"
+        symbol = "?" if grade == "U" else grade
+        return f'<span class="disc tone-{grade}" aria-label="{label}" title="{label}">{symbol}</span>'
 
     def _status_badge(self, status: str, score: int | None = 0) -> str:
         status_text = str(status or "Unknown")
@@ -652,7 +583,7 @@ class ReportGenerator:
     def _evidence_card_html(self, device: dict) -> str:
         """Per-drive evidence card for simple view (certification rationale + deductions)."""
         score = device.get("health_score")
-        grade = device.get("final_grade") or device.get("health_grade", "F")
+        grade = _report_grade(device)
         status = device.get("health_status", "Unknown")
         serial = self._serial_label(device)
         model = str(device.get("model_number") or "—")
@@ -661,7 +592,7 @@ class ReportGenerator:
         rationale = str(device.get("certification_rationale") or "—")
         score_display = "—" if score is None else score
         score_for_badge = score if isinstance(score, int) else None
-        ungraded = is_ungraded(device) or str(grade).upper() in ("UNGRADED", "U")
+        ungraded = grade == "U"
         if ungraded:
             cert_badge = self._badge_html("Not graded", "muted")
         else:
@@ -669,6 +600,18 @@ class ReportGenerator:
         flags = device.get("warning_flags") or []
         reasons = device.get("ungraded_reasons") or []
         extra_bits = []
+        if not ungraded:
+            defect = device.get("defect_grade")
+            cap = device.get("age_cap_grade")
+            if defect or cap:
+                details = [
+                    f"{name} {html.escape(str(value))}"
+                    for name, value in (("Defect grade", defect), ("Age cap", cap), ("Final grade", grade))
+                    if value
+                ]
+                extra_bits.append(
+                    f'<div class="evidence-rationale"><h4>Grade details</h4><p>{" · ".join(details)}</p></div>'
+                )
         if reasons:
             extra_bits.append(
                 '<div class="evidence-rationale"><h4>Ungraded reasons</h4>'
@@ -679,6 +622,12 @@ class ReportGenerator:
                 '<div class="evidence-rationale"><h4>Warning flags</h4>'
                 f"<p>{html.escape(' | '.join(str(f) for f in flags))}</p></div>"
             )
+        for label, getter in self._hardware_columns():
+            value = getter(device)
+            if value is not None and value not in ("unknown", ""):
+                extra_bits.append(
+                    f'<div class="evidence-rationale"><h4>{label}</h4><p>{html.escape(str(value))}</p></div>'
+                )
         extra_html = "".join(extra_bits)
         host_sub = ""
         if self.show_host_columns and device.get("machine_name"):
@@ -691,7 +640,7 @@ class ReportGenerator:
                   <p class="evidence-card__sub">{html.escape(model)} · FW {html.escape(firmware)}{host_sub}</p>
                 </div>
                 <div class="evidence-card__badges">
-                  {self._grade_badge(str(grade))}
+                  {self._grade_badge(grade)}
                   {self._status_badge(str(status), score_for_badge)}
                   {cert_badge}
                 </div>
@@ -1183,6 +1132,26 @@ class ReportGenerator:
     def _devices_any_ata_ssd(devices: list[dict]) -> bool:
         return any(d.get("transport_protocol") == "ATA" and d.get("media_type") == "SSD" for d in devices)
 
+    @staticmethod
+    def _hardware_columns() -> list[tuple]:
+        def advisories(device: dict) -> str:
+            return " | ".join(
+                f"{item.get('severity')} {item.get('url')}"
+                for item in device.get("firmware_advisories") or []
+                if isinstance(item, dict)
+            )
+
+        return [
+            ("Drive class evidence", lambda d: d.get("drive_class_reason")),
+            ("Passthrough", lambda d: d.get("transport")),
+            ("Recording type", lambda d: d.get("recording_type")),
+            ("SED locking enabled", lambda d: d.get("sed_locking_enabled")),
+            ("SED locked", lambda d: d.get("sed_locked")),
+            ("Sanitize status", lambda d: d.get("sanitize_status")),
+            ("Global data erased (controller)", lambda d: d.get("erase_verified")),
+            ("Firmware advisories", advisories),
+        ]
+
     def _grading_tail_specs(self) -> list[tuple[str, object]]:
         def _join_list(key: str):
             def _fn(d: dict):
@@ -1208,6 +1177,7 @@ class ReportGenerator:
             ("Revert certified", lambda d: d.get("revert_certified", "—")),
             ("Recommended use", lambda d: d.get("recommended_use", "—")),
             ("Drive class", lambda d: d.get("drive_class", "—")),
+            *self._hardware_columns(),
             ("Scan timestamp", lambda d: d.get("scan_timestamp", "—")),
             ("Revert standard version", lambda d: d.get("revert_standard_version", "—")),
             ("CDI certified", lambda d: "Yes" if d.get("is_certified") else "No"),
@@ -1295,38 +1265,20 @@ class ReportGenerator:
 
         return base + tail
 
-    def _advanced_csv_headers(self, enriched: list[dict]) -> list[str]:
-        """Stable union of advanced column headers for CSV export."""
-        seen_cat: set[str] = set()
-        present: list[str] = []
-        for d in enriched:
-            c = d.get("report_category", "Other")
-            if c not in seen_cat:
-                seen_cat.add(c)
-                present.append(c)
+    @staticmethod
+    def _advanced_csv_headers(columns: dict, json_columns: dict) -> list[str]:
+        """Generate headers from the same per-category specs used for each row."""
         order = [label for label, _ in _REPORT_TABS] + ["Other"]
-        categories = [c for c in order if c in seen_cat] + [c for c in present if c not in order]
+        headers = {"Report category": None}
+        for cat in [c for c in order if c in columns] + [c for c in columns if c not in order]:
+            for spec in (*columns[cat], *json_columns[cat]):
+                headers[spec[0]] = None
+        return list(headers)
 
-        headers: list[str] = ["Report category"]
-        seen_h = set(headers)
-        for cat in categories:
-            cat_devices = [d for d in enriched if d.get("report_category") == cat]
-            for spec in self._advanced_column_specs(cat, cat_devices):
-                h = spec[0]
-                if h not in seen_h:
-                    seen_h.add(h)
-                    headers.append(h)
-            for h in ReportGenerator._nvme_csv_json_column_names(cat, cat_devices):
-                if h not in seen_h:
-                    seen_h.add(h)
-                    headers.append(h)
-        return headers
-
-    def _category_panel(self, title: str, slug: str, devices: list[dict], active: bool = False) -> str:
-        active_class = self._active_class(active)
+    def _category_panel(self, title: str, slug: str, devices: list[dict]) -> str:
+        panel_class = "" if devices else " tab-panel--empty"
         if not devices:
             # On paper an empty category is a wasted page.
-            active_class += " tab-panel--empty"
             body = '<p class="empty-cat">No devices in this category.</p>'
         else:
             rows_simple = "".join(self._generate_row_simple(d) for d in devices)
@@ -1347,16 +1299,16 @@ class ReportGenerator:
             )
 
         return f"""
-        <section class="tab-panel{active_class}" data-panel="{html.escape(slug)}" aria-labelledby="hdr-{html.escape(slug)}">
+        <section class="tab-panel{panel_class}" data-panel="{html.escape(slug)}" aria-labelledby="hdr-{html.escape(slug)}">
             <h2 class="cat-head" id="hdr-{html.escape(slug)}">{html.escape(title)}</h2>
-            <p class="cat-meta">{len(devices)} drive(s) · serial-keyed summary · per-drive evidence below</p>
+
             {body}
         </section>"""
 
     def _generate_row_simple(self, device: dict) -> str:
         """Grading-focused row (serial + score + grade badge)."""
         score = device.get("health_score")
-        grade = device.get("final_grade") or device.get("health_grade", "F")
+        grade = _report_grade(device)
         status = device.get("health_status", "Unknown")
         model = str(device.get("model_number") or "—")
         score_display = "—" if score is None else score
@@ -1365,15 +1317,20 @@ class ReportGenerator:
         if self.show_host_columns:
             host_name = str(device.get("machine_name") or "—")
             scanned_at = format_scan_time(device.get("host_scanned_at"))
-            host_cells = f'<td>{html.escape(host_name)}</td><td class="mono">{html.escape(scanned_at)}</td>'
+            host_cells = (
+                f'<td class="host">{html.escape(host_name)}</td><td class="mono">{html.escape(scanned_at)}</td>'
+            )
         return (
-            "<tr>"
+            f'<tr data-grade="{grade}">'
             f'<td class="col-serial">{html.escape(self._serial_label(device))}</td>'
             f"{host_cells}"
-            f"<td>{html.escape(model)}</td>"
+            f'<td class="model">{html.escape(model)}</td>'
+            f'<td class="mono">{html.escape(self._format_capacity(device.get("bytes") or device.get("capacity")))}</td>'
             f'<td class="score mono">{html.escape(str(score_display))}</td>'
-            f"<td>{self._grade_badge(str(grade))}</td>"
+            f"<td>{self._grade_badge(grade)}</td>"
             f"<td>{self._status_badge(str(status), score_for_badge)}</td>"
+            '<td class="interactive"><button class="evidence" aria-haspopup="dialog">Evidence '
+            f"{_icon('m9 6 6 6-6 6')}</button></td>"
             "</tr>"
         )
 
@@ -1518,10 +1475,10 @@ class ReportGenerator:
                     <thead>
                         <tr>
                             <th>Serial</th>{host_headers}
-                            <th>Model</th>
+                            <th>Model</th><th>Capacity</th>
                             <th>Score</th>
-                            <th>Grade</th>
-                            <th>Status</th>
+                            <th>Final grade</th>
+                            <th>Status</th><th class="interactive" aria-label="Evidence"></th>
                         </tr>
                     </thead>
                     <tbody>{rows_simple}</tbody>
@@ -1562,513 +1519,3 @@ class ReportGenerator:
         if value >= 10:
             return f"{value:.1f} {units[unit_idx]}"
         return f"{value:.2f} {units[unit_idx]}"
-
-    def _get_report_layout_css(self) -> str:
-        """Layout/components — shadcn-aligned, tokens from cdi_brand_palette.css."""
-        return """
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-          font-family: var(--font);
-          background: var(--background);
-          color: var(--foreground);
-          display: flex;
-          min-height: 100vh;
-          line-height: 1.5;
-          -webkit-font-smoothing: antialiased;
-        }
-        .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-        .main { flex: 1; padding: 1.75rem 2rem 3rem; max-width: 72rem; min-width: 0; }
-
-        /* Sidebar (shadcn Sidebar-like) */
-        .sidebar {
-          width: var(--sidebar-w);
-          flex-shrink: 0;
-          background: var(--sidebar);
-          color: var(--sidebar-foreground);
-          border-right: 1px solid var(--sidebar-border);
-          display: flex;
-          flex-direction: column;
-          position: sticky;
-          top: 0;
-          align-self: flex-start;
-          min-height: 100vh;
-        }
-        .brand {
-          padding: 1rem 1rem 0.875rem;
-          border-bottom: 1px solid var(--sidebar-border);
-          display: flex;
-          flex-direction: column;
-          gap: 0.75rem;
-        }
-        .brand-logo { width: 100%; max-width: 11rem; }
-        .brand-logo-svg { display: block; width: 100%; height: auto; }
-        .brand-text strong { display: block; font-size: 0.9375rem; font-weight: 600; color: var(--foreground); }
-        .brand-text span { font-size: 0.75rem; color: var(--muted-foreground); font-weight: 500; }
-        .nav-tabs {
-          display: flex;
-          flex-direction: column;
-          padding: 0.5rem;
-          gap: 0.125rem;
-          flex: 1;
-        }
-        .nav-tabs .tab-btn {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 0.75rem;
-          padding: 0.5rem 0.75rem;
-          border-radius: calc(var(--radius) - 2px);
-          text-decoration: none;
-          color: var(--sidebar-foreground);
-          font-size: 0.875rem;
-          font-weight: 500;
-          border: none;
-          background: transparent;
-          transition: background .15s, color .15s;
-        }
-        .nav-tabs .tab-btn:hover { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); }
-        .nav-tabs .tab-btn.active {
-          background: var(--sidebar-accent);
-          color: var(--sidebar-primary);
-          font-weight: 600;
-        }
-        .tab-title { flex: 1; min-width: 0; }
-        .tab-count {
-          font-family: var(--mono);
-          font-size: 0.6875rem;
-          background: var(--muted);
-          color: var(--muted-foreground);
-          padding: 0.125rem 0.5rem;
-          border-radius: 999px;
-          white-space: nowrap;
-        }
-        .nav-tabs .tab-btn.active .tab-count {
-          background: var(--primary);
-          color: var(--primary-foreground);
-        }
-        .sidebar-foot {
-          padding: 0.75rem 1rem;
-          font-size: 0.6875rem;
-          color: var(--muted-foreground);
-          border-top: 1px solid var(--sidebar-border);
-        }
-
-        /* Hero + view toggle */
-        .hero { margin-bottom: 1.5rem; }
-        .hero h1 {
-          font-size: 1.5rem;
-          font-weight: 600;
-          letter-spacing: -0.025em;
-          color: var(--foreground);
-        }
-        .hero-sub { color: var(--muted-foreground); margin-top: 0.25rem; font-size: 0.9375rem; }
-        .hero-time {
-          font-size: 0.8125rem;
-          color: var(--muted-foreground);
-          margin-top: 0.5rem;
-          font-family: var(--mono);
-        }
-        .hero-top {
-          display: flex;
-          flex-wrap: wrap;
-          align-items: flex-start;
-          justify-content: space-between;
-          gap: 1rem;
-        }
-        .view-mode-bar {
-          display: inline-flex;
-          align-items: center;
-          gap: 0.25rem;
-          padding: 0.25rem;
-          background: var(--muted);
-          border-radius: var(--radius);
-        }
-        .view-mode-label {
-          font-size: 0.6875rem;
-          font-weight: 500;
-          color: var(--muted-foreground);
-          padding: 0 0.5rem;
-        }
-        .mode-btn {
-          padding: 0.375rem 0.75rem;
-          border-radius: calc(var(--radius) - 2px);
-          border: none;
-          background: transparent;
-          color: var(--muted-foreground);
-          font-family: var(--font);
-          font-size: 0.8125rem;
-          font-weight: 500;
-          cursor: pointer;
-        }
-        .mode-btn:hover { color: var(--foreground); }
-        .mode-btn.active {
-          background: var(--card);
-          color: var(--foreground);
-          box-shadow: 0 1px 2px rgba(0,0,0,.06);
-        }
-        body[data-view="simple"] .advanced-only { display: none !important; }
-        body[data-view="advanced"] .simple-only { display: none !important; }
-
-        /* Summary cards */
-        .summary-strip {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
-          gap: 0.75rem;
-          margin-bottom: 1.75rem;
-        }
-        .s-card {
-          background: var(--card);
-          color: var(--card-foreground);
-          border: 1px solid var(--border);
-          border-radius: var(--radius);
-          padding: 1rem 1.125rem;
-        }
-        .s-label {
-          font-size: 0.75rem;
-          font-weight: 500;
-          color: var(--muted-foreground);
-        }
-        .s-val {
-          display: block;
-          font-size: 1.5rem;
-          font-weight: 600;
-          font-family: var(--mono);
-          margin-top: 0.25rem;
-          letter-spacing: -0.02em;
-        }
-        .s-ok .s-val { color: var(--primary); }
-        .s-warn .s-val { color: var(--warn); }
-        .s-bad .s-val { color: var(--destructive); }
-
-        .tab-panel { display: none; }
-        .tab-panel.active { display: block; }
-        .cat-head {
-          font-size: 1.125rem;
-          font-weight: 600;
-          color: var(--foreground);
-          margin-bottom: 0.25rem;
-        }
-        .cat-meta { font-size: 0.8125rem; color: var(--muted-foreground); margin-bottom: 1rem; }
-        .empty-cat {
-          padding: 2rem;
-          background: var(--card);
-          border: 1px dashed var(--border);
-          border-radius: var(--radius);
-          color: var(--muted-foreground);
-          text-align: center;
-          font-size: 0.875rem;
-        }
-
-        /* Badges (shadcn Badge-like) */
-        .badge {
-          display: inline-flex;
-          align-items: center;
-          border-radius: 999px;
-          padding: 0.125rem 0.625rem;
-          font-size: 0.75rem;
-          font-weight: 500;
-          line-height: 1.25rem;
-          border: 1px solid transparent;
-          white-space: nowrap;
-        }
-        .badge--ok { background: var(--primary-soft); color: var(--cdi-foliage-green); }
-        .badge--warn { background: var(--warn-soft); color: #a16207; }
-        .badge--bad { background: var(--danger-soft); color: var(--destructive); }
-        .badge--muted { background: var(--muted); color: var(--muted-foreground); }
-
-        /* Evidence cards (simple view) */
-        .evidence-grid {
-          display: flex;
-          flex-direction: column;
-          gap: 1rem;
-          margin-bottom: 1.5rem;
-        }
-        .evidence-card {
-          background: var(--card);
-          border: 1px solid var(--border);
-          border-radius: var(--radius);
-          padding: 1.25rem;
-        }
-        .evidence-card__head {
-          display: flex;
-          flex-wrap: wrap;
-          align-items: flex-start;
-          justify-content: space-between;
-          gap: 0.75rem;
-          margin-bottom: 1rem;
-        }
-        .evidence-card__title {
-          font-size: 1rem;
-          font-weight: 600;
-          font-family: var(--mono);
-          letter-spacing: -0.01em;
-        }
-        .evidence-card__sub {
-          font-size: 0.8125rem;
-          color: var(--muted-foreground);
-          margin-top: 0.125rem;
-        }
-        .evidence-card__badges { display: flex; flex-wrap: wrap; gap: 0.375rem; }
-        .evidence-metrics {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
-          gap: 0.75rem;
-          margin-bottom: 1rem;
-          padding: 0.875rem;
-          background: var(--muted);
-          border-radius: calc(var(--radius) - 2px);
-        }
-        .evidence-metrics dt {
-          font-size: 0.6875rem;
-          font-weight: 500;
-          color: var(--muted-foreground);
-        }
-        .evidence-metrics dd { font-size: 0.875rem; font-weight: 500; margin-top: 0.125rem; }
-        .evidence-rationale, .evidence-deductions { margin-top: 1rem; }
-        .evidence-rationale h4, .evidence-deductions h4 {
-          font-size: 0.75rem;
-          font-weight: 600;
-          color: var(--muted-foreground);
-          margin-bottom: 0.375rem;
-        }
-        .evidence-rationale p { font-size: 0.875rem; line-height: 1.55; }
-        .evidence-empty { font-size: 0.8125rem; color: var(--muted-foreground); }
-        .deduction-list { list-style: none; display: flex; flex-direction: column; gap: 0.5rem; }
-        .deduction {
-          display: flex;
-          gap: 0.625rem;
-          align-items: flex-start;
-          padding: 0.625rem 0.75rem;
-          border-radius: calc(var(--radius) - 2px);
-          border: 1px solid var(--border);
-          background: var(--background);
-          font-size: 0.8125rem;
-        }
-        .deduction-sev {
-          flex-shrink: 0;
-          font-size: 0.6875rem;
-          font-weight: 600;
-          text-transform: uppercase;
-          letter-spacing: 0.04em;
-          padding: 0.125rem 0.375rem;
-          border-radius: 0.25rem;
-        }
-        .deduction--critical .deduction-sev { background: var(--danger-soft); color: var(--destructive); }
-        .deduction--warning .deduction-sev { background: var(--warn-soft); color: #a16207; }
-        .deduction--info .deduction-sev { background: var(--muted); color: var(--muted-foreground); }
-        .deduction-body { min-width: 0; }
-        .deduction-meta {
-          display: block;
-          margin-top: 0.25rem;
-          font-family: var(--mono);
-          font-size: 0.6875rem;
-          color: var(--muted-foreground);
-        }
-
-        /* Tables (shadcn Table-like) */
-        .table-wrap {
-          overflow-x: auto;
-          background: var(--card);
-          border: 1px solid var(--border);
-          border-radius: var(--radius);
-          margin-bottom: 1.5rem;
-        }
-        .device-table {
-          width: 100%;
-          border-collapse: collapse;
-          font-size: 0.875rem;
-        }
-        .device-table th,
-        .device-table td {
-          padding: 0.75rem 1rem;
-          text-align: left;
-          border-bottom: 1px solid var(--border);
-          height: 3rem;
-          vertical-align: middle;
-        }
-        .device-table th {
-          background: transparent;
-          color: var(--muted-foreground);
-          font-weight: 500;
-          font-family: var(--font);
-          font-size: 0.75rem;
-          text-transform: none;
-          letter-spacing: 0;
-          height: 2.75rem;
-        }
-        .device-table tbody tr:hover { background: color-mix(in srgb, var(--muted) 50%, transparent); }
-        .device-table tbody tr:last-child td { border-bottom: 0; }
-        .device-table .score { font-weight: 600; font-family: var(--mono); }
-        .device-table--simple td { font-size: 0.875rem; }
-        .device-table--wide { font-size: 0.75rem; font-family: var(--mono); min-width: max-content; }
-        .device-table--wide th {
-          white-space: normal;
-          min-width: 8.5rem;
-          max-width: 12rem;
-          line-height: 1.35;
-          vertical-align: bottom;
-          position: sticky;
-          top: 0;
-          z-index: 2;
-          background: var(--card);
-        }
-        .device-table--wide .col-head--key { min-width: 9rem; }
-        .device-table--wide .cell-stat {
-          max-width: 18rem;
-          min-width: 7rem;
-          vertical-align: top;
-          height: auto;
-          padding-top: 0.625rem;
-          padding-bottom: 0.625rem;
-        }
-        .device-table--wide .cell-stat__clamp {
-          display: -webkit-box;
-          -webkit-box-orient: vertical;
-          -webkit-line-clamp: 8;
-          overflow: hidden;
-          word-break: break-word;
-          white-space: pre-wrap;
-          line-height: 1.45;
-        }
-        .device-table--wide .cell-stat__body {
-          display: block;
-          word-break: break-word;
-          white-space: pre-wrap;
-          line-height: 1.55;
-        }
-        .device-table--wide td:first-child,
-        .device-table--wide th:first-child {
-          position: sticky;
-          left: 0;
-          z-index: 1;
-          background: var(--card);
-          box-shadow: 2px 0 4px rgba(0,0,0,.04);
-        }
-        .device-table--wide thead th:first-child { z-index: 3; }
-        .cell-stat--is-missing { color: var(--muted-foreground); font-style: italic; }
-        .cell-stat--is-bool { font-family: var(--font); font-weight: 600; }
-        .cell-stat--is-multiline { line-height: 1.55; }
-        .cell-deductions {
-          max-width: 24rem;
-          font-size: 0.75rem;
-          word-break: break-word;
-          vertical-align: top;
-        }
-        .col-serial { font-weight: 600; font-family: var(--mono); }
-        .grade-a, .grade-b { color: var(--cdi-foliage-green); font-weight: 600; }
-        .grade-c { color: var(--warn); font-weight: 600; }
-        .grade-d { color: #c65f00; font-weight: 600; }
-        .grade-f { color: var(--destructive); font-weight: 600; }
-        .status-healthy { color: var(--primary); }
-        .status-warning { color: var(--warn); }
-        .status-failed { color: var(--destructive); }
-
-        .nvme-json-blobs { display: none !important; }
-        .nvme-log-btns { display: flex; flex-direction: column; gap: 0.375rem; align-items: flex-start; }
-        .btn-json-log {
-          padding: 0.375rem 0.625rem;
-          border-radius: calc(var(--radius) - 2px);
-          border: 1px solid var(--border);
-          background: var(--card);
-          color: var(--foreground);
-          font-size: 0.6875rem;
-          font-weight: 500;
-          cursor: pointer;
-          font-family: var(--font);
-        }
-        .btn-json-log:hover { background: var(--muted); }
-        .cell-nvme-log-btns { max-width: 11rem; white-space: normal; vertical-align: top; }
-
-        .cdi-json-modal[hidden] { display: none !important; }
-        .cdi-json-modal:not([hidden]) {
-          position: fixed;
-          inset: 0;
-          z-index: 50;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-        }
-        .cdi-json-modal__backdrop {
-          position: absolute;
-          inset: 0;
-          background: rgba(28, 25, 23, 0.5);
-        }
-        .cdi-json-modal__dialog {
-          position: relative;
-          z-index: 1;
-          max-width: min(920px, 92vw);
-          max-height: 85vh;
-          width: 100%;
-          background: var(--card);
-          border-radius: var(--radius);
-          border: 1px solid var(--border);
-          box-shadow: 0 16px 48px rgba(0,0,0,0.18);
-          display: flex;
-          flex-direction: column;
-          overflow: hidden;
-        }
-        .cdi-json-modal__head {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 0.75rem;
-          padding: 0.75rem 1rem;
-          border-bottom: 1px solid var(--border);
-        }
-        .cdi-json-modal__title { font-size: 0.9375rem; margin: 0; font-weight: 600; }
-        .cdi-json-modal__close {
-          border: none;
-          background: transparent;
-          font-size: 1.25rem;
-          line-height: 1;
-          cursor: pointer;
-          color: var(--muted-foreground);
-          padding: 0.25rem 0.5rem;
-          border-radius: calc(var(--radius) - 2px);
-        }
-        .cdi-json-modal__close:hover { background: var(--muted); color: var(--foreground); }
-        .cdi-json-modal__pre {
-          margin: 0;
-          padding: 1rem;
-          overflow: auto;
-          flex: 1;
-          font-family: var(--mono);
-          font-size: 0.75rem;
-          line-height: 1.45;
-          white-space: pre-wrap;
-          word-break: break-word;
-        }
-
-        .page-foot {
-          margin-top: 2.5rem;
-          padding-top: 1.25rem;
-          border-top: 1px solid var(--border);
-          text-align: center;
-          font-size: 0.75rem;
-          color: var(--muted-foreground);
-        }
-        @media print {
-          .sidebar { display: none; }
-          .main { max-width: 100%; padding: 1rem; }
-          .tab-panel { display: block !important; page-break-before: always; }
-          .tab-panel:first-of-type { page-break-before: auto; }
-          .tab-panel--empty { display: none !important; }
-          /* A flex container cannot keep its items whole across a page break. */
-          .evidence-grid { display: block; }
-          .evidence-card { break-inside: avoid; margin-bottom: 1rem; }
-          .view-mode-bar { display: none; }
-        }
-        @media (max-width: 900px) {
-          body { flex-direction: column; }
-          .sidebar {
-            position: relative;
-            width: 100%;
-            min-height: unset;
-            flex-direction: row;
-            flex-wrap: wrap;
-            align-items: center;
-          }
-          .nav-tabs { flex-direction: row; flex-wrap: wrap; width: 100%; }
-          .main { padding: 1.25rem; }
-        }
-        """

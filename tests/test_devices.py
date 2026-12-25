@@ -654,10 +654,10 @@ class TestSynologySataDevices:
 
         assert [d["name"] for d in devices.scanned] == [str(dev / "sata1"), "/dev/sda"]
         smart_cmds = sorted(c for c in issued if "--xall" in c)
-        # Normal devices keep smartctl autodetection (no -d); only /dev/sataN is forced.
+        # Preserve SAT passthrough reported during discovery, including USB bridges.
         assert smart_cmds == sorted(
             [
-                "sudo /usr/sbin/smartctl --xall /dev/sda --json=ov",
+                "sudo /usr/sbin/smartctl -d sat --xall /dev/sda --json=ov",
                 f"sudo /usr/sbin/smartctl -d sat --xall {dev / 'sata1'} --json=ov",
             ]
         )

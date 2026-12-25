@@ -470,13 +470,21 @@ def revert_fields(device: dict, score: Any = None, *, endurance_limit: int | Non
     # For UNGRADED rows, surface the §15 reason codes in fail_reason_codes too
     # so JSON/CSV consumers that only look at fail codes still see why (#117/#122).
     codes = list(reasons) if ungraded else fail_reason_codes(deductions)
+    if device.get("sed_locked") and "F-SECURITY-LOCK" not in codes:
+        codes = [*codes, "F-SECURITY-LOCK"]
+    advisories = getattr(score, "firmware_advisories", device.get("firmware_advisories") or [])
+    flags = warning_flags(device, endurance_limit=endurance_limit)
+    if advisories and "FIRMWARE_ADVISORY" not in flags:
+        flags.append("FIRMWARE_ADVISORY")
     fields: dict[str, Any] = {
         "revert_standard_version": REVERT_STANDARD_VERSION,
         "scan_timestamp": device.get("scan_timestamp") or _now_utc_iso(),
         "drive_class": drive_class(device, score),
         "grading_status": STATUS_UNGRADED if ungraded else STATUS_GRADED,
         "ungraded_reasons": reasons,
-        "warning_flags": warning_flags(device, endurance_limit=endurance_limit),
+        "warning_flags": flags,
+        "firmware_advisories": advisories,
+        "drive_class_reason": getattr(score, "drive_class_reason", device.get("drive_class_reason")),
         "attribute_grades": {} if ungraded else attribute_grades(score, device),
         # Stage 2 / Stage 3 intermediate grades and §12.5 multi-factor flag:
         # populated by the scoring engine when available, otherwise None.

@@ -95,9 +95,10 @@ The `abcdf` profile computes a letter grade first and then a score consistent wi
 
 1. **Stage 1 — fail-gates.** Any critical deduction (list above) → **F / 0**.
 2. **Stage 2 — age cap (§5).** POH caps the best achievable grade by drive class (`grading.age_cap`):
-   - Enterprise (SAS/SCSI, NVMe): > 40,000 h → max **B**; > 60,000 h → max **C**.
-   - Consumer (ATA/SATA): > 20,000 h → max **B**; > 60,000 h → max **D**.
+   - Enterprise (SAS/SCSI, NVMe and recognized enterprise ATA models): > 40,000 h → max **B**; > 60,000 h → max **C**.
+   - Consumer (other ATA/SATA): > 20,000 h → max **B**; > 60,000 h → max **D**.
    - Unknown POH → no cap (flag `POH_NOT_REPORTED`).
+   - An explicit `drive_class` takes precedence. ATA model families such as Intel DC, Samsung PM/SM8xx, Micron 5100–5400, Kingston DC, Nytro, Exos, Ultrastar and Toshiba MG or a named power-loss protection attribute 175 can select the enterprise table. Check `drive_class_reason` for the evidence. Attribute number 175 alone is insufficient.
 3. **Stage 3 — per-attribute grades** (each recorded in `attribute_grades`):
 
    | Attribute | A | B | C | D | F |
@@ -106,6 +107,7 @@ The `abcdf` profile computes a letter grade first and then a score consistent wi
    | ATA uncorrectable errors | 0 | 1–5 | 6–25 | 26–100 | > 100 |
    | SCSI grown defects | 0 | 1–9 | 10–50 | 51–100 | > 100 |
    | SCSI uncorrected errors | 0 | 1–5 | 6–25 | 26–100 | > 100 |
+   | NVMe lifetime CCTT (minutes) | 0 | 1–59 | 60–599 | ≥ 600 | Optional override |
    | SSD available spare (%) | ≥ 80 | ≥ 60 | ≥ 40 | < 40 and ≥ AVSPT | < AVSPT |
    | SSD endurance (percentage used ≥ 100%) | — | — | **C** | D with other warnings | — |
    | Self-test history | none | — | 1 old | 1 recent or 2+ old | 2+ recent |
@@ -160,6 +162,16 @@ Every result carries `grading_status` (`GRADED` / `UNGRADED`), `warning_flags`, 
 
 - **UNGRADED** (no letter grade, not counted as failed, not certified): security-locked drive, SMART unreadable, device open failure/timeout, USB or RAID passthrough failure, unsupported protocol (`ungraded_reasons`).
 - **Warning flags:** `SMART_RESET_SUSPECTED`, `DUPLICATE_SERIAL`, `TUR_UNAVAILABLE`, `TUR_NOT_READY`, `POH_NOT_REPORTED`, `MISSING_DEFECT_DATA`, `ENDURANCE_EXCEEDED`.
+
+### Hardware evidence
+
+- Discovery preserves a supported smartctl passthrough type in `transport`, including each RAID slot. A shared controller path gives no per-disk readiness evidence. An absent SMART result through passthrough produces an ungraded record. A missing critical counter adds `PASSTHROUGH_INCOMPLETE` and applies the normal missing-data rule.
+- An affirmative TCG lock from the read-only [sedutil query](https://github.com/Drive-Trust-Alliance/sedutil/blob/master/Common/DtaDev.cpp) blocks grading. Locking enabled alone does not establish a lock. Missing probe data leaves `sed_locked` and `sed_locking_enabled` unknown.
+- `sanitize_status` reports the [NVMe Sanitize log](https://github.com/linux-nvme/nvme-cli/blob/master/Documentation/nvme-log-sanitize.html) or an ATA/SCSI status field if supplied. After successful NVMe completion, `erase_verified` reflects the controller's Global Data Erased bit. This signal alone cannot certify media destruction. Missing evidence is null.
+- `recording_type` uses sysfs or [smartctl zone information](https://github.com/smartmontools/smartmontools/blob/master/smartmontools/ataprint.cpp) and a limited [WD SMR model list](https://blog.westerndigital.com/wp-content/uploads/2020/04/2020_04_22_WD_SMR_SKUs_1Slide.pdf). The flags are `ZONED_DRIVE` and `SMR_DRIVE`. An unknown recording method makes no CMR claim.
+- `firmware_advisories` in thresholds YAML replaces the built-in advisory list. Match the complete vendor and model with case-insensitive regular expressions and revisions with exact strings. A matching rule sets `FIRMWARE_ADVISORY` and includes the severity and HTTPS URL for review. Severity describes the advisory and leaves the health grade unchanged. The initial rule covers selected [HPE SAS SSD revisions](https://support.hpe.com/connect/s/softwaredetails?language=en_US&softwareId=MTX-c3ef73c05b084156ac0d872892&tab=releaseNotes).
+
+See [hardware QA](QA-grading.md) for the bench matrix and limits of each signal.
 
 ### Thresholds configuration
 
@@ -344,7 +356,7 @@ NVMe SSDs use the standard **SMART / Health Information** log page (**log identi
 - Percentage used exceeds the CDI threshold (`binary` only; `abcdf` grades C/D).
 - Failed NVMe self-tests (result codes 5–7) per [Self-test history](#self-test-history). CDI accepts both `entries[].result` and smartctl `table[].self_test_result.value` shapes.
 - Composite temperature at or above the drive's CCTEMP. The fixed 55/60 °C fallback is never used for NVMe.
-- Lifetime Critical Composite Temperature Time (CCTT) above `nvme.cctt_critical_minutes` (default 0).
+- Lifetime Critical Composite Temperature Time (CCTT) above an explicitly configured `nvme.cctt_critical_minutes`. The default is `null`, which applies the [duration bands](NVME_HEALTH_POLICY.md).
 - Endurance Group Critical Warning Summary is non-zero, when reported.
 - OCP C0h, when present: capacitor health below `nvme.ocp.capacitor_health_min`, uncorrectable read errors, uncorrected end-to-end errors, bad user NAND blocks below `nvme.ocp.bad_user_nand_critical`, system data used at 100%. These thresholds are CDI's own, not OCP requirements.
 

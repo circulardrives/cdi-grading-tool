@@ -22,6 +22,7 @@ const DriveDetailsPage = lazy(() =>
     default: m.DriveDetailsPage,
   }))
 )
+const InventoryPage = lazy(() => import("@/pages/inventory/inventory-page"))
 const BenchesPage = lazy(() =>
   import("@/pages/benches-page").then((m) => ({ default: m.BenchesPage }))
 )
@@ -85,6 +86,16 @@ export function App() {
               </Suspense>
             }
           />
+          {!__CDI_DEMO__ && (
+            <Route
+              path="inventory"
+              element={
+                <Suspense fallback={<PageFallback />}>
+                  <InventoryPage />
+                </Suspense>
+              }
+            />
+          )}
           <Route
             path="benches"
             element={

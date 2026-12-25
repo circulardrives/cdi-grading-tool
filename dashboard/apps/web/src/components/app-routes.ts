@@ -4,6 +4,7 @@
  */
 import {
   ActivityIcon,
+  ClipboardListIcon,
   FileTextIcon,
   HardDriveIcon,
   LayoutGridIcon,
@@ -23,6 +24,16 @@ export type NavItem = {
 export const NAV_ITEMS: NavItem[] = [
   { to: "/", label: "Overview", icon: LayoutGridIcon, scoped: true },
   { to: "/drives", label: "Drives", icon: HardDriveIcon, scoped: true },
+  ...(__CDI_DEMO__
+    ? []
+    : [
+        {
+          to: "/inventory",
+          label: "Inventory",
+          icon: ClipboardListIcon,
+          scoped: false,
+        },
+      ]),
   { to: "/benches", label: "Benches", icon: ServerIcon, scoped: false },
   { to: "/self-tests", label: "Self-tests", icon: ActivityIcon, scoped: false },
   { to: "/reports", label: "Reports", icon: FileTextIcon, scoped: true },
