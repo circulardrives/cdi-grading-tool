@@ -27,7 +27,11 @@ This guide provides information for developers working on CDI Health.
 
 ## Testing
 
-Continuous integration is defined in **`.github/workflows/ci.yml`**: pytest on Python **3.10, 3.12, and 3.13** (the shared job lives in `.github/workflows/pytest.yml`), pre-commit + license headers, dashboard lint/typecheck/build, and a wheel install + mock-scan smoke test. The **🏁 Required** job aggregates these and is the only required status check. `.github/workflows/release.yml` additionally install-tests the `.deb` on `ubuntu:22.04` (Python 3.10) and `debian:bookworm` (Python 3.11). Install **`pip install -e '.[dev,api]'`** locally so FastAPI tests (`tests/test_api.py`) collect.
+Run `pip install -e '.[dev,api]'` locally so pytest can collect the FastAPI tests in `tests/test_api.py`.
+
+The [CI workflow](.github/workflows/ci.yml) runs pytest on Python **3.10, 3.12, and 3.13** through the [shared pytest workflow](.github/workflows/pytest.yml). It also checks pre-commit hooks and license headers, lints and builds the dashboard, checks types, and runs a mock scan from an installed wheel. The **🏁 Required** job aggregates the blocking checks.
+
+The [release workflow](.github/workflows/release.yml) tests installation, use, and removal of the `.deb` on `ubuntu:24.04`, `debian:bookworm`, and `debian:trixie`.
 
 For manual/hardware QA with mock data or real devices, see **[TESTING.md](TESTING.md)**.
 
@@ -265,7 +269,7 @@ Dockerfiles live under `deploy/docker/`. Pull requests build images in CI (amd64
 
 ### Install in Development Mode
 ```bash
-pip install -e .[dev]
+pip install -e '.[dev,api]'
 ```
 
 ### Create Release
