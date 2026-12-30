@@ -38,7 +38,7 @@ jobs:
       # Every python3 the packages are installed on gets its own dependency
       # lock (see "Prepare package layout"). 3.12 is listed last so it stays
       # the default interpreter for the build itself.
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: |
             3.10
